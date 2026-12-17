@@ -1,0 +1,1202 @@
+#!/usr/bin/env python3
+"""
+cargoy — AI-Native Rust Build Base MVP (Zero-Dependency CLI)
+
+Solves three concrete pain points in AI-assisted & multi-worktree Rust workflows:
+1. Scene-based presets (`local-fast` vs `multi-worktree`) with platform-adaptive linkers,
+   explicitly avoiding the `sccache` + incremental compilation conflict. `local-fast`
+   also neutralizes an inherited `[build] rustc-wrapper` (e.g. a global sccache config).
+2. AI-friendly diagnostic compression (`cargoy check` / `clippy` / `test`): deduplicates,
+   folds only true duplicate cascades (same file + code + full message), keeps root-cause
+   spans and suggestions, strips verbose Cargo JSON noise (~95%+ token reduction), and
+   never reports `OK` when Cargo itself failed (stderr tail is surfaced instead).
+3. Worktree `target/` disk hygiene (`cargoy gc`, mtime taken from the newest file in the
+   tree, symlinked target dirs skipped) and effective-config auditing (`cargoy doctor`,
+   resolving project → ancestor → $CARGO_HOME → env like Cargo does).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterator
+
+try:  # Python 3.11+
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
+
+VERSION = "0.1.2-mvp"
+
+# Error codes that frequently cause downstream cascading noise in the same file
+ROOT_CAUSE_PRIORITY = {
+    "E0432": 1,  # unresolved import
+    "E0433": 1,  # failed to resolve
+    "E0412": 1,  # cannot find type
+    "E0405": 2,  # cannot find trait
+    "E0425": 2,  # cannot find value
+    "E0422": 2,  # cannot find struct/variant
+    "E0599": 3,  # no method named
+    "E0308": 3,  # mismatched types
+    "E0061": 3,  # wrong number of arguments
+    "E0277": 4,  # trait bound not satisfied
+}
+
+
+@dataclass
+class CompactDiagnostic:
+    level: str
+    code: str
+    message: str
+    file: str
+    line: int
+    col: int
+    snippet: str = ""
+    fix: str = ""
+    help_text: str = ""
+    folded_count: int = 0
+    extra_lines: list[int] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "level": self.level,
+            "code": self.code,
+            "loc": f"{self.file}:{self.line}:{self.col}" if self.file else "",
+            "msg": self.message,
+        }
+        if self.snippet:
+            d["code_line"] = self.snippet
+        if self.fix:
+            d["fix"] = self.fix
+        elif self.help_text:
+            d["help"] = self.help_text
+        if self.folded_count > 0:
+            d["folded"] = self.folded_count
+            if self.extra_lines:
+                d["also_lines"] = self.extra_lines[:5]
+        return d
+
+
+@dataclass
+class CargoConfigSource:
+    path: Path
+    data: dict[str, Any]
+    text: str
+
+
+def detect_platform() -> tuple[str, str]:
+    sys_name = platform.system().lower()
+    if sys_name.startswith("darwin"):
+        os_key = "macos"
+    elif sys_name.startswith("windows"):
+        os_key = "windows"
+    else:
+        os_key = "linux"
+    arch = platform.machine().lower()
+    return os_key, arch
+
+
+def detect_best_linker(os_key: str) -> dict[str, Any]:
+    """Return platform-adaptive linker recommendation and cargo config lines."""
+    if os_key == "linux":
+        clang = shutil.which("clang")
+        mold = shutil.which("mold")
+        lld = shutil.which("lld") or shutil.which("ld.lld")
+        if mold and clang:
+            return {
+                "name": "mold (via clang)",
+                "available": True,
+                "target_cfg": 'target.\'cfg(target_os = "linux")\'',
+                "linker": "clang",
+                "rustflags": ["-C", "link-arg=-fuse-ld=mold"],
+                "note": "Fastest linker on Linux.",
+            }
+        if mold:
+            return {
+                "name": "mold (via gcc)",
+                "available": True,
+                "target_cfg": 'target.\'cfg(target_os = "linux")\'',
+                "linker": None,
+                "rustflags": ["-C", "link-arg=-fuse-ld=mold"],
+                "note": "Using mold via default cc driver (install clang if gcc < 12 rejects -fuse-ld=mold).",
+            }
+        if lld and clang:
+            return {
+                "name": "lld (via clang)",
+                "available": True,
+                "target_cfg": 'target.\'cfg(target_os = "linux")\'',
+                "linker": "clang",
+                "rustflags": ["-C", "link-arg=-fuse-ld=lld"],
+                "note": "Fast LLVM linker; install mold for even faster incremental links.",
+            }
+        return {
+            "name": "system default (ld)",
+            "available": False,
+            "target_cfg": 'target.\'cfg(target_os = "linux")\'',
+            "linker": None,
+            "rustflags": [],
+            "note": "Install `mold` + `clang` (e.g. apt/pacman/brew) for 3-10x faster linking.",
+        }
+
+    if os_key == "macos":
+        # Apple ld-prime (Xcode 15+) is already very fast; mold is not recommended on macOS
+        lld = shutil.which("ld64.lld")
+        return {
+            "name": "Apple ld-prime (native)" if not lld else "Apple ld-prime (native; ld64.lld detected)",
+            "available": True,
+            "target_cfg": 'target.\'cfg(target_os = "macos")\'',
+            "linker": None,
+            "rustflags": [],
+            "note": "macOS uses Apple's fast ld-prime by default + unpacked split-debuginfo (mold is Linux-only).",
+        }
+
+    # Windows
+    host = ""
+    if shutil.which("rustc"):
+        _, out, _ = run_cmd_capture(["rustc", "-vV"])
+        for line in out.splitlines():
+            if line.startswith("host:"):
+                host = line.split(":", 1)[1].strip()
+                break
+    is_gnu = "gnu" in host
+    lld_link = shutil.which("lld-link")
+    if is_gnu:
+        return {
+            "name": "windows-gnu default (or rust-lld)",
+            "available": True,
+            "target_cfg": 'target.\'cfg(target_os = "windows")\'',
+            "linker": None,
+            "rustflags": [],
+            "note": "windows-gnu target: keep the GNU linker or set `linker = \"rust-lld\"` explicitly; lld-link is MSVC-only.",
+        }
+    if lld_link:
+        return {
+            "name": "lld-link",
+            "available": True,
+            "target_cfg": 'target.\'cfg(target_os = "windows")\'',
+            "linker": "lld-link",
+            "rustflags": [],
+            "note": "Fast LLVM linker on Windows (MSVC target). The Rust 1.90 rust-lld default applies only to x86_64-unknown-linux-gnu, not Windows.",
+        }
+    return {
+        "name": "rust-lld / MSVC link.exe",
+        "available": True,
+        "target_cfg": 'target.\'cfg(target_os = "windows")\'',
+        "linker": None,
+        "rustflags": [],
+        "note": "No lld-link on PATH: install LLVM lld-link, use MSVC link.exe, or point `linker` at rustc's bundled rust-lld explicitly (rust-lld is not the Windows default).",
+    }
+
+
+def run_cmd_capture(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError:
+        return 127, "", f"command not found: {cmd[0]}"
+
+
+def dir_stats(path: Path) -> tuple[int, float]:
+    """Return (total_bytes, latest_mtime) for a real directory tree, never following symlinks."""
+    total = 0
+    latest = 0.0
+    if not path.exists() or path.is_symlink():
+        return 0, 0.0
+    try:
+        latest = path.stat().st_mtime
+    except OSError:
+        pass
+    for root, dirs, files in os.walk(path, followlinks=False):
+        for name in dirs + files:
+            fp = Path(root) / name
+            try:
+                st = fp.lstat()
+            except OSError:
+                continue
+            if name in files and not fp.is_symlink():
+                total += st.st_size
+            if st.st_mtime > latest:
+                latest = st.st_mtime
+    return total, latest
+
+
+def dir_size_bytes(path: Path) -> int:
+    return dir_stats(path)[0]
+
+
+def fmt_bytes(n: int) -> str:
+    val = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f}{unit}" if unit != "B" else f"{int(val)}B"
+        val /= 1024.0
+    return f"{n}B"
+
+
+def get_git_worktrees(cwd: Path) -> list[dict[str, str]]:
+    rc, out, _ = run_cmd_capture(["git", "worktree", "list", "--porcelain"], cwd=cwd)
+    if rc != 0:
+        return []
+    worktrees: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            if cur:
+                worktrees.append(cur)
+                cur = {}
+            continue
+        if line.startswith("worktree "):
+            cur["path"] = line[len("worktree ") :].strip()
+        elif line.startswith("branch "):
+            cur["branch"] = line[len("branch ") :].strip()
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD ") :].strip()
+        elif line in ("bare", "detached", "prunable"):
+            cur[line] = "true"
+    if cur:
+        worktrees.append(cur)
+    return worktrees
+
+
+# ---------------------------------------------------------------------------
+# Cargo effective configuration resolution
+# ---------------------------------------------------------------------------
+
+
+def _load_toml(path: Path) -> dict[str, Any]:
+    if tomllib is None:
+        return {}
+    try:
+        with path.open("rb") as f:
+            data = tomllib.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _read_cfg(path: Path) -> CargoConfigSource:
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        text = ""
+    return CargoConfigSource(path=path, data=_load_toml(path), text=text)
+
+
+def find_cargo_config(cwd: Path) -> Path | None:
+    for p in (cwd / ".cargo" / "config.toml", cwd / ".cargo" / "config"):
+        if p.exists():
+            return p
+    return None
+
+
+def cargo_config_chain(cwd: Path) -> list[CargoConfigSource]:
+    """Config files Cargo merges, ordered from highest priority (closest) to lowest."""
+    chain: list[CargoConfigSource] = []
+    seen: set[Path] = set()
+    for d in [cwd, *cwd.parents]:
+        for name in ("config.toml", "config"):
+            p = d / ".cargo" / name
+            if p.is_file():
+                rp = p.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    chain.append(_read_cfg(p))
+                break
+    cargo_home = Path(os.environ.get("CARGO_HOME") or (Path.home() / ".cargo"))
+    for name in ("config.toml", "config"):
+        p = cargo_home / name
+        if p.is_file():
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                chain.append(_read_cfg(p))
+            break
+    return chain
+
+
+def _effective_rustc_wrapper(chain: list[CargoConfigSource]) -> tuple[str, str]:
+    if "RUSTC_WRAPPER" in os.environ:
+        return os.environ["RUSTC_WRAPPER"].strip(), "env RUSTC_WRAPPER"
+    for src in chain:
+        build = src.data.get("build")
+        if isinstance(build, dict) and isinstance(build.get("rustc-wrapper"), str):
+            return build["rustc-wrapper"].strip(), str(src.path)
+    return "", "default (no wrapper)"
+
+
+def _effective_incremental(chain: list[CargoConfigSource], cwd: Path) -> tuple[str, str]:
+    """Return (value, source). value is '' when Cargo's dev default (implicit incremental) applies."""
+    if "CARGO_INCREMENTAL" in os.environ:
+        return os.environ["CARGO_INCREMENTAL"].strip(), "env CARGO_INCREMENTAL"
+    for src in chain:
+        env_tbl = src.data.get("env")
+        if isinstance(env_tbl, dict) and "CARGO_INCREMENTAL" in env_tbl:
+            raw = env_tbl["CARGO_INCREMENTAL"]
+            if isinstance(raw, dict):
+                raw = raw.get("value", "")
+            return str(raw).strip(), f"{src.path} [env]"
+    manifest = cwd / "Cargo.toml"
+    if manifest.is_file():
+        m = _load_toml(manifest)
+        prof = m.get("profile") if isinstance(m.get("profile"), dict) else {}
+        dev = prof.get("dev") if isinstance(prof.get("dev"), dict) else {}
+        inc = dev.get("incremental")
+        if isinstance(inc, bool):
+            return ("1" if inc else "0"), f"{manifest} [profile.dev].incremental"
+    return "", "default (cargo dev default: implicit incremental)"
+
+
+def _effective_target_dir(chain: list[CargoConfigSource]) -> tuple[str, str]:
+    env_val = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_val:
+        return env_val, "env CARGO_TARGET_DIR"
+    for src in chain:
+        build = src.data.get("build")
+        if isinstance(build, dict) and isinstance(build.get("target-dir"), str) and build["target-dir"].strip():
+            return build["target-dir"].strip(), str(src.path)
+        env_tbl = src.data.get("env")
+        if isinstance(env_tbl, dict) and "CARGO_TARGET_DIR" in env_tbl:
+            raw = env_tbl["CARGO_TARGET_DIR"]
+            if isinstance(raw, dict):
+                raw = raw.get("value", "")
+            if str(raw).strip():
+                return str(raw).strip(), f"{src.path} [env]"
+    return "", "default (per-worktree target/)"
+
+
+def _iter_strings(obj: Any) -> Iterator[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _iter_strings(v)
+
+
+def _config_mention(chain: list[CargoConfigSource], needles: tuple[str, ...]) -> tuple[Path, str] | None:
+    """Search parsed TOML values (comments are ignored) across all effective config files."""
+    for src in chain:
+        for s in _iter_strings(src.data):
+            low = s.lower()
+            if any(n in low for n in needles):
+                return src.path, s
+    return None
+
+
+def _is_sccache(wrapper: str) -> bool:
+    if not wrapper:
+        return False
+    return Path(wrapper).name.lower().startswith("sccache")
+
+
+def _wrapper_binary_exists(wrapper: str) -> bool:
+    p = Path(wrapper)
+    if p.is_absolute() or os.sep in wrapper:
+        return p.exists()
+    return shutil.which(wrapper) is not None
+
+
+def _disp_path(p: Path, cwd: Path) -> str:
+    try:
+        rp = p.resolve()
+        return str(rp.relative_to(cwd.resolve()))
+    except Exception:
+        return str(p)
+
+
+# ---------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    cwd = Path(args.dir).resolve()
+    os_key, arch = detect_platform()
+    linker = detect_best_linker(os_key)
+
+    rustc = shutil.which("rustc")
+    cargo = shutil.which("cargo")
+    sccache = shutil.which("sccache")
+
+    rustc_ver = "missing"
+    if rustc:
+        _, out, _ = run_cmd_capture(["rustc", "--version"])
+        rustc_ver = out.strip() or "installed"
+
+    chain = cargo_config_chain(cwd)
+    wrapper, wrapper_src = _effective_rustc_wrapper(chain)
+    inc_val, inc_src = _effective_incremental(chain, cwd)
+    target_dir, target_src = _effective_target_dir(chain)
+
+    def _fmt_src(src: str) -> str:
+        head = src.split(" ")[0]
+        if os.path.isabs(head):
+            show = _disp_path(Path(head), cwd)
+            if show == str(Path(head)):
+                home = str(Path.home())
+                if show.startswith(home + os.sep):
+                    show = "~" + show[len(home) :]
+            return show + src[len(head) :]
+        return src
+
+    print(f"[cargoy doctor] platform={os_key}/{arch}")
+    print(f"  rustc      : {rustc_ver}")
+    print(f"  cargo      : {'ok' if cargo else 'missing'}")
+    print(f"  sccache    : {sccache or 'not installed'}")
+    print(f"  linker     : {linker['name']} ({linker['note']})")
+    print(f"  wrapper    : {wrapper or '(disabled)'} <- {_fmt_src(wrapper_src)}")
+    inc_show = inc_val if inc_val else "unset (implicit dev incremental)"
+    print(f"  incremental: {inc_show} <- {_fmt_src(inc_src)}")
+    if target_dir:
+        print(f"  target-dir : {target_dir} <- {_fmt_src(target_src)}")
+
+    conflicts: list[str] = []
+    advisories: list[str] = []
+
+    uses_sccache = _is_sccache(wrapper)
+    inc_on = inc_val in ("1", "true")
+    inc_off = inc_val in ("0", "false")
+
+    if uses_sccache:
+        if not _wrapper_binary_exists(wrapper):
+            conflicts.append(
+                f"WRAPPER MISSING: rustc-wrapper is `{wrapper}` ({_fmt_src(wrapper_src)}) but the binary was not found. "
+                "Install sccache or disable the wrapper (`cargoy init --profile local-fast --write`)."
+            )
+        if inc_on:
+            if wrapper_src == "env RUSTC_WRAPPER":
+                hint = (
+                    "RUSTC_WRAPPER comes from the environment and overrides project config: "
+                    "unset it in the shell or use the `multi-worktree` profile (CARGO_INCREMENTAL=0)."
+                )
+            else:
+                hint = (
+                    "Fix: run `cargoy init --profile local-fast --write` (writes [build] rustc-wrapper = \"\" to "
+                    "neutralize an inherited wrapper), or use `multi-worktree` (CARGO_INCREMENTAL=0)."
+                )
+            conflicts.append(
+                f"CONFLICT: sccache wrapper `{wrapper}` ({_fmt_src(wrapper_src)}) with CARGO_INCREMENTAL={inc_val} "
+                f"({_fmt_src(inc_src)}). sccache refuses incremental builds (exit 101, zero compiler diagnostics). {hint}"
+            )
+        elif not inc_off:
+            advisories.append(
+                "sccache is active with Cargo's implicit incremental dev builds: sccache only caches the "
+                "non-incremental units. For worktree/CI workloads prefer `CARGO_INCREMENTAL=0` (the `multi-worktree` profile)."
+            )
+
+    mold_hit = _config_mention(chain, ("fuse-ld=mold",))
+    if mold_hit and os_key != "linux":
+        conflicts.append(
+            f"PLATFORM MISMATCH: {_disp_path(mold_hit[0], cwd)} configures `mold` (found `{mold_hit[1]}`), "
+            f"which is Linux-only; current OS is {os_key}. Run `cargoy init --profile local-fast --write` to regenerate "
+            "a platform-adaptive config."
+        )
+
+    cranelift_hit = _config_mention(chain, ("cranelift",))
+    if cranelift_hit and "nightly" not in rustc_ver:
+        conflicts.append(
+            f"TOOLCHAIN CONFLICT: {_disp_path(cranelift_hit[0], cwd)} references Cranelift backend but rustc is "
+            f"`{rustc_ver}` (not nightly). Cranelift is nightly-only; keep stable for team/CI reliability."
+        )
+
+    worktrees = get_git_worktrees(cwd)
+    if len(worktrees) > 1:
+        total_target = 0
+        print(f"  worktrees ({len(worktrees)} detected):")
+        for wt in worktrees:
+            wt_path = Path(wt["path"])
+            t_dir = wt_path / "target"
+            sz, _ = dir_stats(t_dir)
+            total_target += sz
+            branch = wt.get("branch", "detached").replace("refs/heads/", "")
+            print(f"    - {branch:<24} {fmt_bytes(sz):>8}  {wt_path}")
+        if target_dir:
+            conflicts.append(
+                f"MULTI-AGENT LOCK RISK: CARGO_TARGET_DIR=`{target_dir}` ({_fmt_src(target_src)}) is shared across "
+                f"{len(worktrees)} worktrees. Parallel agents will block on Cargo's file lock. Prefer per-worktree "
+                "target/ + shared sccache (or per-worktree targets with `cargoy gc`)."
+            )
+        if not uses_sccache:
+            advisories.append(
+                f"{len(worktrees)} worktrees detected (total target/ {fmt_bytes(total_target)}) without sccache. "
+                "Consider `cargoy init --profile multi-worktree --write` to share compiled deps without lock contention."
+            )
+
+    if conflicts:
+        print("\n[conflicts]")
+        for i, w in enumerate(conflicts, 1):
+            print(f"  {i}. {w}")
+    if advisories:
+        print("\n[advisories]")
+        for i, w in enumerate(advisories, 1):
+            print(f"  {i}. {w}")
+    if not conflicts:
+        print("\n[ok] No configuration conflicts detected.")
+        return 0
+    return 1
+
+
+# ---------------------------------------------------------------------------
+# init
+# ---------------------------------------------------------------------------
+
+
+def generate_config_toml(profile: str, os_key: str) -> str:
+    linker = detect_best_linker(os_key)
+    lines: list[str] = [
+        f"# Generated by cargoy v{VERSION} (profile: {profile}, platform: {os_key})",
+        "# Safe defaults: avoids sccache+incremental conflict and hardcoding Linux-only linkers.",
+        "",
+    ]
+
+    if profile == "local-fast":
+        lines.extend(
+            [
+                "[build]",
+                "# Neutralize any inherited [build] rustc-wrapper (e.g. a global sccache in $CARGO_HOME/config.toml):",
+                "# sccache refuses incremental builds, so local-fast disables the wrapper explicitly.",
+                'rustc-wrapper = ""',
+                "",
+                "[env]",
+                "# Keep incremental compilation ON for fast single-repo micro-edits (do NOT pair with sccache)",
+                'CARGO_INCREMENTAL = "1"',
+                "",
+            ]
+        )
+    elif profile == "multi-worktree":
+        sccache_bin = shutil.which("sccache") or "sccache"
+        lines.extend(
+            [
+                "[build]",
+                f'rustc-wrapper = "{sccache_bin}"',
+                "",
+                "[env]",
+                "# REQUIRED for sccache: sccache cannot cache incremental compilation artifacts",
+                'CARGO_INCREMENTAL = "0"',
+                "",
+                "# Note for Multi-Agent worktrees:",
+                "# Do NOT force a single shared CARGO_TARGET_DIR across concurrent agents (causes Cargo lock contention).",
+                "# Keep per-worktree target/ + shared sccache, and periodically run `cargoy gc --apply`.",
+                "",
+            ]
+        )
+
+    # Platform-adaptive linker block
+    if linker["linker"] or linker["rustflags"]:
+        lines.append(f"[{linker['target_cfg']}]")
+        if linker["linker"]:
+            lines.append(f'linker = "{linker["linker"]}"')
+        if linker["rustflags"]:
+            flags_str = ", ".join(f'"{f}"' for f in linker["rustflags"])
+            lines.append(f"rustflags = [{flags_str}]")
+        lines.append("")
+    else:
+        lines.append(f"# Linker: {linker['name']} — {linker['note']}")
+        lines.append("")
+
+    # Fast dev profile hints (Cargo.toml / config.toml compatible profile overrides)
+    lines.extend(
+        [
+            "[profile.dev]",
+            "# Faster check/debug builds while preserving stack traces",
+            'debug = "line-tables-only"',
+        ]
+    )
+    if os_key == "macos":
+        lines.append('split-debuginfo = "unpacked"')
+    lines.append("")
+    return "\n".join(lines)
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    os_key, _ = detect_platform()
+    if args.os:
+        os_key = args.os
+    content = generate_config_toml(args.profile, os_key)
+
+    if args.profile == "multi-worktree" and not shutil.which("sccache"):
+        print(
+            "[cargoy] WARN: `sccache` not found on PATH; the multi-worktree preset will fail to build until it is installed.",
+            file=sys.stderr,
+        )
+
+    if not args.write:
+        print(f"# --- Preview (.cargo/config.toml) for profile={args.profile}, os={os_key} ---")
+        print("# Pass `--write` to apply (existing config will be backed up to config.toml.bak)\n")
+        print(content)
+        return 0
+
+    target_dir = Path(args.dir).resolve() / ".cargo"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file = target_dir / "config.toml"
+    if cfg_file.exists():
+        backup = target_dir / "config.toml.bak"
+        shutil.copy2(cfg_file, backup)
+        print(f"[cargoy] Backed up existing config to {backup}")
+    cfg_file.write_text(content, encoding="utf-8")
+    print(f"[cargoy] Wrote {cfg_file} (profile={args.profile}, os={os_key})")
+
+    if args.profile == "local-fast" and os.environ.get("RUSTC_WRAPPER", "").strip():
+        print(
+            f"[cargoy] WARN: RUSTC_WRAPPER={os.environ['RUSTC_WRAPPER']!r} is set in the environment and overrides "
+            "project config. Unset it (or use the multi-worktree profile) or sccache may reject incremental builds.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Diagnostic compression
+# ---------------------------------------------------------------------------
+
+
+def _extract_primary_span(msg: dict[str, Any]) -> dict[str, Any] | None:
+    spans = msg.get("spans") or []
+    for sp in spans:
+        if sp.get("is_primary"):
+            return sp
+    return spans[0] if spans else None
+
+
+def _compose_message(text: str, span: dict[str, Any] | None) -> str:
+    """Attach the primary span label (e.g. `expected String, found i32`) to the headline."""
+    label = ((span or {}).get("label") or "").strip()
+    if label and label.lower() not in text.lower():
+        return f"{text}: {label}" if text else label
+    return text
+
+
+def _extract_fix_and_help(msg: dict[str, Any]) -> tuple[str, str]:
+    fix = ""
+    help_text = ""
+    for child in msg.get("children") or []:
+        c_level = child.get("level", "")
+        c_msg = (child.get("message") or "").strip()
+        for sp in child.get("spans") or []:
+            repl = sp.get("suggested_replacement")
+            if repl is not None and repl != "" and not fix:
+                app = sp.get("suggestion_applicability", "")
+                tag = "" if app == "MachineApplicable" else f" ({app})" if app else ""
+                repl_s = repl.strip().replace("\r", "").replace("\n", "\\n")
+                if len(repl_s) > 60:
+                    repl_s = repl_s[:57] + "..."
+                fix = f"{c_msg}: {repl_s}{tag}" if c_msg else f"{repl_s}{tag}"
+        if not help_text and c_level in ("help", "note") and c_msg:
+            if not c_msg.startswith("for more information about this error"):
+                help_text = c_msg
+    if len(fix) > 160:
+        fix = fix[:157] + "..."
+    return fix, help_text
+
+
+def _extract_snippet(span: dict[str, Any] | None) -> str:
+    if not span:
+        return ""
+    texts = span.get("text") or []
+    if not texts:
+        return ""
+    raw = (texts[0].get("text") or "").strip()
+    if len(raw) > 120:
+        return raw[:117] + "..."
+    return raw
+
+
+def compress_cargo_json_stream(
+    lines: list[str],
+    max_errors: int = 10,
+    include_warnings: bool = False,
+) -> dict[str, Any]:
+    raw_bytes = sum(len(l.encode("utf-8")) for l in lines)
+    raw_errors = 0
+    raw_warnings = 0
+    dupes_dropped = 0
+    folded_cascades = 0
+
+    seen_keys: set[tuple[str, str, str, int, str]] = set()
+    errors: list[CompactDiagnostic] = []
+    warnings: list[CompactDiagnostic] = []
+
+    for line in lines:
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        if obj.get("reason") != "compiler-message":
+            continue
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+
+        level = msg.get("level", "")
+        if level not in ("error", "warning"):
+            continue
+
+        text = (msg.get("message") or "").strip()
+        # Drop cargo/rustc summary boilerplate
+        if text.startswith("aborting due to ") or text.startswith("could not compile "):
+            continue
+        if text.endswith("warning emitted") or text.endswith("warnings emitted"):
+            continue
+
+        code_obj = msg.get("code")
+        code = code_obj.get("code", "") if isinstance(code_obj, dict) else ""
+        if not code:
+            code = "ERR" if level == "error" else "WARN"
+
+        span = _extract_primary_span(msg)
+        file_name = span.get("file_name", "") if span else ""
+        line_no = int(span.get("line_start", 0)) if span else 0
+        col_no = int(span.get("column_start", 0)) if span else 0
+        message = _compose_message(text, span)
+
+        if level == "error":
+            raw_errors += 1
+        else:
+            raw_warnings += 1
+
+        dedup_key = (level, code, file_name, line_no, message)
+        if dedup_key in seen_keys:
+            dupes_dropped += 1
+            continue
+        seen_keys.add(dedup_key)
+
+        snippet = _extract_snippet(span)
+        fix, help_text = _extract_fix_and_help(msg)
+
+        diag = CompactDiagnostic(
+            level=level,
+            code=code,
+            message=message,
+            file=file_name,
+            line=line_no,
+            col=col_no,
+            snippet=snippet,
+            fix=fix,
+            help_text=help_text,
+        )
+        if level == "error":
+            errors.append(diag)
+        else:
+            warnings.append(diag)
+
+    # Fold only true duplicate cascades: same file + same code + same full message
+    # (including span label, so distinct `expected X, found Y` errors stay separate).
+    grouped_errors: dict[tuple[str, str, str], CompactDiagnostic] = {}
+    folded_list: list[CompactDiagnostic] = []
+    for err in errors:
+        gkey = (err.file, err.code, err.message)
+        if gkey in grouped_errors and err.file:
+            root = grouped_errors[gkey]
+            root.folded_count += 1
+            if err.line and err.line not in root.extra_lines:
+                root.extra_lines.append(err.line)
+            folded_cascades += 1
+        else:
+            grouped_errors[gkey] = err
+            folded_list.append(err)
+
+    # Prioritize root-cause error codes (unresolved imports/types before downstream type mismatches)
+    folded_list.sort(key=lambda d: (ROOT_CAUSE_PRIORITY.get(d.code, 5), d.file, d.line))
+
+    truncated_errors = max(0, len(folded_list) - max_errors)
+    kept_errors = folded_list[:max_errors]
+
+    # Hide warnings when errors exist unless explicitly requested
+    hidden_warnings = 0
+    kept_warnings: list[CompactDiagnostic] = []
+    if kept_errors and not include_warnings:
+        hidden_warnings = len(warnings)
+    else:
+        kept_warnings = warnings[:max_errors]
+        hidden_warnings = max(0, len(warnings) - len(kept_warnings))
+
+    return {
+        "ok": len(kept_errors) == 0,
+        "raw_bytes": raw_bytes,
+        "raw_errors": raw_errors,
+        "raw_warnings": raw_warnings,
+        "dupes_dropped": dupes_dropped,
+        "folded_cascades": folded_cascades,
+        "truncated_errors": truncated_errors,
+        "hidden_warnings": hidden_warnings,
+        "errors": kept_errors,
+        "warnings": kept_warnings,
+    }
+
+
+def _tail_lines(text: str, n: int = 15) -> list[str]:
+    lines = [l.rstrip() for l in text.splitlines() if l.strip()]
+    return lines[-n:]
+
+
+def _summarize_test_output(lines: list[str], max_lines: int = 15) -> list[str]:
+    """libtest prints its failure blocks and final `test result:` line at the end; keep that tail."""
+    clean = [l.rstrip() for l in lines if l.strip()]
+    return clean[-max_lines:]
+
+
+def render_ai_output(
+    res: dict[str, Any],
+    show_stats: bool = True,
+    cargo_rc: int | None = None,
+    stderr_tail: list[str] | None = None,
+    test_lines: list[str] | None = None,
+    subcmd: str | None = None,
+) -> str:
+    items: list[CompactDiagnostic] = res["errors"] + res["warnings"]
+    body_lines: list[str] = []
+
+    for idx, d in enumerate(items, 1):
+        loc = f"{d.file}:{d.line}:{d.col}" if d.file else "<unknown>"
+        prefix = "" if d.level == "error" else "[W] "
+        fold_suffix = ""
+        if d.folded_count > 0:
+            also = ",".join(str(x) for x in d.extra_lines[:4])
+            more = f" @L{also}" if also else ""
+            fold_suffix = f" (+{d.folded_count} similar{more})"
+        body_lines.append(f"{idx}. {prefix}{d.code} {loc} | {d.message}{fold_suffix}")
+        if d.snippet:
+            body_lines.append(f"   code: {d.snippet}")
+        if d.fix:
+            body_lines.append(f"   fix : {d.fix}")
+        elif d.help_text:
+            body_lines.append(f"   help: {d.help_text}")
+
+    if res["truncated_errors"] > 0:
+        body_lines.append(f"... +{res['truncated_errors']} more root errors omitted (use --max-errors to expand)")
+
+    body = "\n".join(body_lines)
+    tests_failed = bool(test_lines) and cargo_rc not in (None, 0)
+    cargo_failed_without_diag = cargo_rc not in (None, 0) and res["ok"] and not test_lines
+    ok = res["ok"] and cargo_rc in (None, 0)
+    status = "OK" if ok else "FAIL"
+    meta_parts = [f"{len(res['errors'])} root err"]
+    if tests_failed:
+        meta_parts.append("test run failed")
+    elif cargo_failed_without_diag:
+        meta_parts.append(f"cargo exited {cargo_rc} with no compiler diagnostics")
+    if res["folded_cascades"]:
+        meta_parts.append(f"{res['folded_cascades']} folded")
+    if res["dupes_dropped"]:
+        meta_parts.append(f"{res['dupes_dropped']} dupes")
+    if res["hidden_warnings"]:
+        meta_parts.append(f"{res['hidden_warnings']} warn hidden")
+    elif res["warnings"]:
+        meta_parts.append(f"{len(res['warnings'])} warn")
+
+    header = f"[cargoy] {status}: " + ", ".join(meta_parts)
+    sections = [header]
+    if body:
+        sections.append(body)
+    if stderr_tail:
+        sections.append("[cargo stderr]\n" + "\n".join(stderr_tail))
+    if test_lines:
+        label = f"[{subcmd or 'test'} output]"
+        sections.append(label + "\n" + "\n".join(test_lines))
+
+    if show_stats and res["raw_bytes"] > 0:
+        rendered_body = "\n".join(sections)
+        out_bytes = len(rendered_body.encode("utf-8"))
+        saved_pct = max(0.0, (1.0 - out_bytes / res["raw_bytes"]) * 100.0)
+        est_raw_tok = max(1, res["raw_bytes"] // 4)
+        est_out_tok = max(1, out_bytes // 4)
+        sections[0] += f" | {fmt_bytes(res['raw_bytes'])} -> {fmt_bytes(out_bytes)} (-{saved_pct:.1f}%, ~{est_raw_tok}->{est_out_tok} tok)"
+
+    return "\n".join(sections)
+
+
+# Flags that belong to the libtest harness rather than to `cargo test` itself.
+LIBTEST_FLAGS = (
+    "--nocapture",
+    "--test-threads",
+    "--show-output",
+    "--exact",
+    "--ignored",
+    "--include-ignored",
+    "--skip",
+    "--report-time",
+    "--logfile",
+    "--ensure-time",
+    "--shuffle",
+    "--shuffle-seed",
+    "--test-threads",
+    "--format",
+    "--color",
+)
+
+
+def _split_test_args(extras: list[str], had_ddash: bool) -> tuple[list[str], list[str]]:
+    """Split forwarded args into cargo args and libtest harness args.
+
+    `cargoy test --no-run --nocapture`      -> cargo: [--no-run], harness: [--nocapture]
+    `cargoy test -- --nocapture --exact f`  -> cargo: [],         harness: [--nocapture, --exact, f]
+    """
+    if had_ddash:
+        return [], list(extras)
+    cargo_args: list[str] = []
+    harness_args: list[str] = []
+    in_harness = False
+    for arg in extras:
+        if not in_harness and any(arg == f or arg.startswith(f + "=") for f in LIBTEST_FLAGS):
+            in_harness = True
+        (harness_args if in_harness else cargo_args).append(arg)
+    return cargo_args, harness_args
+
+
+def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
+    cargo_rc: int | None = None
+    stderr_text = ""
+    test_lines: list[str] = []
+
+    if args.stdin:
+        lines = sys.stdin.read().splitlines()
+    else:
+        if not shutil.which("cargo"):
+            print("[cargoy] ERROR: `cargo` not found in PATH.", file=sys.stderr)
+            return 127
+        cargo_cmd = ["cargo", subcmd, "--message-format=json"]
+        if subcmd == "test":
+            cargo_args, harness_args = _split_test_args(args.cargo_args, args.had_ddash)
+            cargo_cmd.extend(cargo_args)
+            if harness_args:
+                cargo_cmd.extend(["--", *harness_args])
+        else:
+            cargo_cmd.extend(args.cargo_args)
+        proc = subprocess.run(
+            cargo_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        cargo_rc = proc.returncode
+        stderr_text = proc.stderr or ""
+        lines = proc.stdout.splitlines()
+        if subcmd == "test":
+            non_json = [l for l in lines if l.strip() and not l.lstrip().startswith("{")]
+            if non_json:
+                test_lines = _summarize_test_output(non_json)
+
+    res = compress_cargo_json_stream(
+        lines,
+        max_errors=args.max_errors,
+        include_warnings=args.include_warnings,
+    )
+
+    cargo_failed_without_diag = (cargo_rc not in (None, 0)) and res["ok"] and not test_lines
+    stderr_tail: list[str] = []
+    if cargo_failed_without_diag or (cargo_rc not in (None, 0) and not res["errors"] and not test_lines):
+        stderr_tail = _tail_lines(stderr_text, 15)
+
+    ok = res["ok"] and cargo_rc in (None, 0)
+
+    if args.format == "json":
+        payload: dict[str, Any] = {
+            "ok": ok,
+            "cargo_rc": cargo_rc,
+            "stats": {
+                "raw_bytes": res["raw_bytes"],
+                "raw_errors": res["raw_errors"],
+                "folded_cascades": res["folded_cascades"],
+                "dupes_dropped": res["dupes_dropped"],
+                "hidden_warnings": res["hidden_warnings"],
+            },
+            "errors": [d.to_dict() for d in res["errors"]],
+            "warnings": [d.to_dict() for d in res["warnings"]],
+        }
+        if stderr_tail:
+            payload["stderr_tail"] = stderr_tail
+        if test_lines:
+            payload["test_output"] = test_lines
+        print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(
+            render_ai_output(
+                res,
+                show_stats=not args.no_stats,
+                cargo_rc=cargo_rc,
+                stderr_tail=stderr_tail,
+                test_lines=test_lines,
+                subcmd=subcmd,
+            )
+        )
+
+    if args.stdin:
+        return 0 if res["ok"] else 1
+    return 0 if ok else (cargo_rc or 1)
+
+
+# ---------------------------------------------------------------------------
+# gc
+# ---------------------------------------------------------------------------
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    cwd = Path(args.dir).resolve()
+    worktrees = get_git_worktrees(cwd)
+    if not worktrees:
+        t_dir = cwd / "target"
+        if t_dir.exists():
+            sz = dir_size_bytes(t_dir)
+            print(f"[cargoy gc] Not a multi-worktree repo. Local target/: {fmt_bytes(sz)}")
+        else:
+            print("[cargoy gc] No git worktrees or target/ directory found.")
+        return 0
+
+    now = time.time()
+    stale_sec = args.stale_days * 86400
+    reclaimable = 0
+    candidates: list[tuple[Path, str, int, float]] = []
+
+    print(f"[cargoy gc] Scanning {len(worktrees)} worktrees (stale threshold: {args.stale_days}d)...")
+    for idx, wt in enumerate(worktrees):
+        wt_path = Path(wt["path"])
+        t_dir = wt_path / "target"
+        branch = wt.get("branch", "detached").replace("refs/heads/", "")
+        if not t_dir.exists():
+            continue
+        if t_dir.is_symlink():
+            print(f"  [SYMLINK] {branch:<22} {'skip':>8}  {t_dir} (symlinked target dir; never pruned)")
+            continue
+        sz, latest = dir_stats(t_dir)
+        age_days = (now - latest) / 86400.0 if latest else float("inf")
+        is_main = idx == 0
+        is_stale = (not is_main) and ((now - latest) >= stale_sec or wt.get("prunable") == "true")
+        status = "STALE" if is_stale else ("MAIN" if is_main else "ACTIVE")
+        print(f"  [{status:<6}] {branch:<22} {fmt_bytes(sz):>8}  age={age_days:.1f}d  {t_dir}")
+        if is_stale:
+            reclaimable += sz
+            candidates.append((t_dir, branch, sz, age_days))
+
+    if not candidates:
+        print("[cargoy gc] Nothing stale to clean.")
+        return 0
+
+    if not args.apply:
+        print(f"\n[cargoy gc] Dry-run: would reclaim {fmt_bytes(reclaimable)} across {len(candidates)} worktree(s). Pass `--apply` to delete.")
+        return 0
+
+    reclaimed = 0
+    failed = 0
+    for t_dir, branch, sz, _ in candidates:
+        if t_dir.is_symlink():
+            print(f"  skipped {t_dir} ({branch}): became a symlink")
+            failed += 1
+            continue
+        try:
+            shutil.rmtree(t_dir)
+        except OSError as exc:
+            print(f"  FAILED  {t_dir} ({branch}): {exc}")
+            failed += 1
+            continue
+        if t_dir.exists():
+            print(f"  FAILED  {t_dir} ({branch}): still exists after removal")
+            failed += 1
+            continue
+        reclaimed += sz
+        print(f"  removed {t_dir} ({branch}, {fmt_bytes(sz)})")
+    summary = f"[cargoy gc] Reclaimed {fmt_bytes(reclaimed)}."
+    if failed:
+        summary += f" {failed} removal(s) failed."
+    print(summary)
+    return 1 if failed else 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cargoy",
+        description="AI-Native Rust Build Base MVP: scene presets, diagnostic compressor, worktree GC.",
+    )
+    p.add_argument("--version", action="version", version=f"cargoy {VERSION}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Audit effective Cargo config, linker, sccache/incremental conflicts, and worktrees.")
+    p_doc.add_argument("--dir", default=".", help="Project directory (default: .)")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    # init
+    p_init = sub.add_parser("init", help="Generate scene-based .cargo/config.toml preset.")
+    p_init.add_argument(
+        "--profile",
+        choices=["local-fast", "multi-worktree"],
+        default="local-fast",
+        help="local-fast (incremental ON + fast linker + wrapper neutralized) or multi-worktree (sccache + incremental OFF).",
+    )
+    p_init.add_argument("--os", choices=["linux", "macos", "windows"], default=None, help="Override detected OS.")
+    p_init.add_argument("--dir", default=".", help="Project directory (default: .)")
+    p_init.add_argument("--write", action="store_true", help="Write .cargo/config.toml (default is dry-run preview).")
+    p_init.set_defaults(func=cmd_init)
+
+    # check / clippy / test
+    for name, desc in (
+        ("check", "Run `cargo check` with AI-compressed diagnostics (extra args forwarded to cargo)."),
+        ("clippy", "Run `cargo clippy` with AI-compressed diagnostics (extra args forwarded to cargo)."),
+        ("test", "Run `cargo test` with AI-compressed diagnostics + concise test summary (use --no-run for compile-only)."),
+    ):
+        pw = sub.add_parser(name, help=desc, allow_abbrev=False)
+        pw.add_argument("--format", choices=["ai", "json"], default="ai", help="Output format (default: ai).")
+        pw.add_argument("--max-errors", type=int, default=10, help="Max root errors to emit (default: 10).")
+        pw.add_argument("--include-warnings", action="store_true", help="Show warnings even when errors exist.")
+        pw.add_argument("--no-stats", action="store_true", help="Omit byte/token compression stats.")
+        pw.add_argument("--stdin", action="store_true", help="Read `cargo --message-format=json` stream from stdin.")
+        pw.set_defaults(func=lambda a, _n=name: cmd_cargo_wrap(_n, a))
+
+    # gc
+    p_gc = sub.add_parser("gc", help="Inspect and prune stale target/ directories across git worktrees.")
+    p_gc.add_argument("--dir", default=".", help="Repository directory (default: .)")
+    p_gc.add_argument("--stale-days", type=float, default=3.0, help="Stale age threshold in days (default: 3).")
+    p_gc.add_argument("--apply", action="store_true", help="Actually delete stale worktree target/ dirs.")
+    p_gc.set_defaults(func=cmd_gc)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args, extras = parser.parse_known_args(raw_argv)
+    had_ddash = "--" in raw_argv
+    if extras and extras[0] == "--":
+        extras = extras[1:]
+    if args.command in ("check", "clippy", "test"):
+        args.cargo_args = list(extras)
+        args.had_ddash = had_ddash
+    elif extras:
+        parser.error("unrecognized arguments: " + " ".join(extras))
+    else:
+        args.cargo_args = []
+        args.had_ddash = False
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,67 @@
+---
+name: cargoy-rust-build
+description: Run token-efficient Rust check/clippy/test diagnostics and manage worktree build presets via the `cargoy` CLI. Returns deduplicated root-cause errors (with expected/found span labels and rustc fix suggestions), bounded JSON for scripts, sccache/incremental/linker conflict audits via `cargoy doctor`, and git worktree target/ cleanup. Use whenever editing or verifying Rust code in an AI coding loop, or when builds fail due to sccache/incremental settings or target/ dirs grow across worktrees.
+compatibility: Requires `cargoy` on PATH (Python 3.11+ for the current script) and cargo/rustc; git for worktree features; sccache for the multi-worktree preset. Harness-agnostic; any shell-capable agent.
+license: MIT OR Apache-2.0
+metadata:
+  version: "0.1.2"
+  author: "yuqu"
+  last_updated: "2026-12-18"
+  agent_created: "true"
+---
+
+# cargoy — AI-Native Rust Build Workflow
+
+Use `cargoy` instead of raw `cargo check` / `cargo clippy` / `cargo test` to keep build feedback under ~500 tokens and avoid `sccache`/worktree conflicts.
+
+## Core Commands
+
+- **Fast compile check (default for edit-fix loop)**:
+  ```bash
+  cargoy check
+  ```
+  Returns deduplicated root-cause errors with full message (including `expected X, found Y` span labels), exact `file:line:col`, 1-line snippet, and rustc `fix:` suggestions (hiding warnings until errors reach 0). Only identical errors (same file + code + full message) are folded; distinct root causes stay separate.
+
+- **Structured JSON output (for scripts/harnesses)**:
+  ```bash
+  cargoy check --format json
+  ```
+  Includes `ok` (false whenever cargo fails, even with zero compiler diagnostics), `cargo_rc`, `stats`, `errors`, `warnings`, and `stderr_tail` when cargo failed without diagnostics.
+
+- **Clippy / test**:
+  ```bash
+  cargoy clippy --all-targets
+  cargoy test                # runs tests; appends concise libtest tail (failures + `test result:` line)
+  cargoy test --no-run       # compile tests only, no execution
+  cargoy test --nocapture    # libtest flags are routed after `--` automatically
+  ```
+  Extra arguments are forwarded straight to cargo (`--` is optional; use `--` only to force all remaining args to the test harness).
+
+- **Environment & conflict audit** (resolves effective Cargo config in Cargo's merge order: project → ancestors → `$CARGO_HOME/config.toml` → env; flags `sccache` + `CARGO_INCREMENTAL=1`, `mold` off Linux, Cranelift on non-nightly, shared `CARGO_TARGET_DIR` across worktrees, missing sccache binary):
+  ```bash
+  cargoy doctor
+  ```
+
+- **Generate platform-adaptive `.cargo/config.toml` preset**:
+  - Single-repo rapid edits (incremental ON, inherited `rustc-wrapper` neutralized via `[build] rustc-wrapper = ""`, fast OS linker):
+    ```bash
+    cargoy init --profile local-fast --write
+    ```
+  - Multi-agent `git worktree` parallel dev (sccache ON, incremental OFF, per-worktree target/):
+    ```bash
+    cargoy init --profile multi-worktree --write
+    ```
+
+- **Reclaim stale worktree `target/` disk space** (staleness measured from the newest file inside the tree; symlinked `target/` dirs are skipped and never pruned):
+  ```bash
+  cargoy gc            # dry-run
+  cargoy gc --apply    # delete stale secondary worktree targets
+  ```
+
+## Agent Rules
+
+1. Always run `cargoy check` first after editing `.rs` files; fix root-cause errors (`E0432`/`E0433`/`E0412`/`E0405`/`E0425`) before downstream type errors (`E0308`/`E0599`/`E0277`).
+2. Only pass `--include-warnings` after `cargoy check` returns `OK` (exit 0).
+3. Trust the exit code and the `ok` field: `FAIL` with `[cargo stderr]` means cargo itself failed (bad manifest, wrapper/sccache refusal, build script) even though no compiler diagnostics were parsed.
+4. Never set a shared `CARGO_TARGET_DIR` across parallel worktree agents; use the `multi-worktree` preset (`sccache` + `CARGO_INCREMENTAL=0`) or per-worktree `target/` + `cargoy gc`.
+5. If `cargoy doctor` reports a conflict, apply its fix hint (`cargoy init --profile local-fast --write` for config-level sccache/mold issues; unset `RUSTC_WRAPPER`/`CARGO_INCREMENTAL` for env-level ones) and re-run `cargoy doctor` before building.
