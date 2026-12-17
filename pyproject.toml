@@ -25,6 +25,11 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/lengyuqu/cargoy"
+Repository = "https://github.com/lengyuqu/cargoy"
+Issues = "https://github.com/lengyuqu/cargoy/issues"
+
 [project.scripts]
 cargoy = "cargoy:main"
 

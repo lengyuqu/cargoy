@@ -1,0 +1,109 @@
+# cargoy
+
+[English](README.md) | 简体中文
+
+**面向 AI 编程循环的 Rust 构建工作流 CLI** —— token 高效的诊断压缩、分场景 Cargo 预设、有效配置审计，以及 worktree `target/` 磁盘清理。
+
+> 状态：**早期 MVP（0.1.2）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）分发已在计划中。
+
+## 为什么需要它
+
+AI Agent 驱动、或在多个 `git worktree` 之间并行开发时，Rust 的「编辑 → `cargo check` → 看报错 → 修复」循环会遇到三个实际问题：
+
+1. **诊断噪音大。** `cargo check --message-format=json` 非常啰嗦；几个级联错误就能吐出几千行、浪费上下文 token。`cargoy check` 对输出流做压缩：精确重复的诊断直接丢弃，只有完全相同的重复级联才折叠，保留根因位置、片段与修复建议，错误未清零前隐藏 warning。
+2. **配置冲突不易发现。** `sccache` 拒绝增量编译（`CARGO_INCREMENTAL=1` → exit 101，且不产生任何 compiler-message JSON）；链接器因平台而异（`mold` 仅限 Linux）；Cranelift 需要 nightly；多个 worktree 共享 `CARGO_TARGET_DIR` 会触发 Cargo 文件锁竞争。`cargoy doctor` 按 Cargo 的实际合并顺序（项目 → 祖先目录 → `$CARGO_HOME/config.toml` → 环境变量）解析**生效后**的配置，并给出冲突与修复指引。
+3. **worktree 磁盘膨胀。** 每个 worktree 都可能带着数 GB 的 `target/`。`cargoy gc` 找出陈旧的次级 worktree target，跳过符号链接目录，回收空间。
+
+它**不重写** `rustc`、不添加语言特性、不运行构建服务器、也不替代 `sccache`/链接器/Cargo 缓存；只把现有工具按对 Agent 更友好的默认值组合起来。
+
+## 环境要求
+
+- Python **3.11+**（使用标准库 `tomllib`，无第三方依赖）
+- `PATH` 中有 `cargo` / `rustc`
+- 可选：`git`（worktree 检测与 `gc`）、`sccache`（`multi-worktree` 预设）
+
+已在 macOS（arm64）+ Rust 1.100.1 上验证；Linux 走同一代码路径。Windows 的预设与链接器分支已实现，但尚未实机运行验证。
+
+## 安装
+
+从源码安装（可用 [uv](https://docs.astral.sh/uv/) 或 pipx 做可编辑安装）：
+
+```bash
+git clone https://github.com/lengyuqu/cargoy.git
+cd cargoy
+uv tool install --editable .
+# 或：pipx install .
+```
+
+不借助包管理器也可直接运行脚本：
+
+```bash
+python3 cargoy.py --version
+```
+
+## 快速开始
+
+```bash
+cd <你的 Rust 仓库>
+cargoy doctor                              # 只读审计；存在冲突时退出码 1
+cargoy init --profile local-fast --write   # 写入 .cargo/config.toml（已有配置备份到 config.toml.bak）
+cargoy check                               # 压缩后的根因诊断
+```
+
+## 命令
+
+| 命令 | 用途 |
+|---|---|
+| `cargoy check [--format ai\|json] [--max-errors N] [--include-warnings]` | 带压缩诊断的 `cargo check` |
+| `cargoy clippy ...` | 带压缩诊断的 `cargo clippy` |
+| `cargoy test ...` | 运行 `cargo test`，末尾追加精简的 libtest 摘要（失败项 + `test result:` 行） |
+| `cargoy test --no-run` | 仅编译测试 |
+| `cargoy doctor` | 审计生效配置、wrapper/incremental 冲突、链接器/平台不匹配、工具链问题、worktree target 体积 |
+| `cargoy init --profile local-fast --write` | 增量 ON、`[build] rustc-wrapper = ""`（中和继承来的全局 sccache）、平台自适应链接器、`debug = "line-tables-only"` |
+| `cargoy init --profile multi-worktree --write` | 开启 sccache wrapper、`CARGO_INCREMENTAL = "0"`、按 worktree 隔离 `target/` |
+| `cargoy gc [--apply] [--stale-days N]` | 预演/删除陈旧的次级 worktree `target/`（以树内最新文件时间判断陈旧；符号链接 target 跳过） |
+
+额外参数会直接转发给 cargo（如 `cargoy clippy --all-targets`）。`test` 子命令会自动把 `--nocapture`、`--test-threads`、`--exact`、`--skip` 等 libtest 参数移到 `--` 之后；也可以显式写成 `cargoy test -- --nocapture`。
+
+### 诊断输出示例
+
+```text
+[cargoy] FAIL: 1 root err
+1. E0308 src/main.rs:4:21 | mismatched types: expected `String`, found `i32`
+   code: let v: String = a::x();
+   fix : try using a conversion method: .to_string() (MaybeIncorrect)
+```
+
+- 标题会拼接 primary span 的 label（如 `expected X, found Y`），补齐原始 `mismatched types` 缺失的关键信息。
+- `fix` 保留子提示的上下文说明以及 rustc 的适用性标注。
+- 仅当**同文件 + 同错误码 + 完整消息**都相同时才折叠；不同根因绝不合并。
+- `--format json` 返回稳定结构：`ok`（cargo 失败即为 false，即使没有解析到编译诊断）、`cargo_rc`、`stats`、`errors`、`warnings`，必要时附带 `stderr_tail` / `test_output`。
+- 退出码：成功为 `0`；失败时为 cargo 的退出码（通常 `101`）或 `1`。
+
+### 压缩效果
+
+以下为合成探针 crate 的测量（尚非代表性基准）：
+
+| 场景 | cargo 原始 JSON | `cargoy check` | 降幅 |
+|---|---|---|---|
+| 2 处镜像 `E0308` | 5.9 KB | 169 B | -97.2% |
+| 3 处不同 `E0308` | 8.0 KB | 515 B | -93.7% |
+
+可复现的真实仓库基准测试框架（单仓 + 多 worktree）已在计划中。
+
+## 已知局限
+
+- MVP 为 Python 参考实现；启动开销为几十毫秒，且要求 Python 3.11+。
+- 压缩采用启发式规则，刻意保持保守。
+- `doctor` 使用 `tomllib` 解析 Cargo 配置链；Python < 3.11 时配置审计会静默降级。
+- 暂无 MCP 服务与 watch 模式。
+- Windows 运行时行为尚未验证。
+- 构建脚本或 rustc 失败且没有 `compiler-message` JSON 时，诊断通过 `[cargo stderr]` 原样回传，不做压缩。
+
+## Agent 技能
+
+面向 AI Agent 的工作流规则在 [`SKILL.md`](SKILL.md)（`cargoy-rust-build`）中。可将其加入 Agent 的 skills 目录，或在 `AGENTS.md` 中引用。
+
+## 许可证
+
+双许可，任选其一：[MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。

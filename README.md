@@ -1,5 +1,7 @@
 # cargoy
 
+English | [简体中文](README.zh-CN.md)
+
 **AI-native Rust build workflow CLI** — token-efficient diagnostics, scene-based Cargo presets, effective-config auditing, and worktree `target/` hygiene for AI coding loops.
 
 > Status: **early MVP (0.1.2)**. Python reference implementation, single file, zero pip dependencies. The public interface is small and may evolve before 1.0. Real-repository benchmarks and a compiled (Rust) distribution are planned.
@@ -101,10 +103,6 @@ A reproducible real-repository benchmark harness (single repo and multi-worktree
 ## Agent skill
 
 The workflow rules for AI agents live in [`SKILL.md`](SKILL.md) (`cargoy-rust-build`). Add it to your agent's skills directory or reference it from `AGENTS.md`.
-
-## 中文简介
-
-`cargoy` 是面向 AI 编程循环的 Rust 构建工作流 CLI：压缩 `cargo check/clippy/test` 诊断（去重、仅在完整消息相同时折叠、保留 `expected/found` 与修复建议）、按场景生成 `.cargo/config.toml`（单仓增量 / 多 worktree + sccache）、按 Cargo 配置合并顺序审计冲突（如全局 sccache 与项目 `CARGO_INCREMENTAL=1` 的 exit 101 冲突），以及清理陈旧 worktree 的 `target/`。不重写 rustc、不替代 sccache/链接器，只做 AI 反馈层与安全默认值。当前为 Python 3.11+ 单文件 MVP。
 
 ## License
 
