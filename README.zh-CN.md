@@ -4,7 +4,7 @@
 
 **面向 AI 编程循环的 Rust 构建工作流 CLI** —— token 高效的诊断压缩、分场景 Cargo 预设、有效配置审计，以及 worktree `target/` 磁盘清理。
 
-> 状态：**早期 MVP（0.3.0）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）分发已在计划中。
+> 状态：**早期 MVP（0.4.0）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）分发已在计划中。
 
 ## 为什么需要它
 
@@ -20,7 +20,7 @@ AI Agent 驱动、或在多个 `git worktree` 之间并行开发时，Rust 的�
 
 - Python **3.11+**（使用标准库 `tomllib`，无第三方依赖）
 - `PATH` 中有 `cargo` / `rustc`
-- 可选：`git`（worktree 检测与 `gc`）、`sccache`（`multi-worktree` 预设）
+- 可选：`git`（worktree 检测与 `gc`）、`sccache`（`multi-worktree` 预设）、`cargo-nextest`（`cargoy nextest`）
 
 已在 macOS（arm64）+ Rust 1.100.1 上验证；CI 在 Ubuntu、macOS、Windows 上运行单测与 CLI 端到端测试。Windows 链接器预设生成尚未在真实 MSVC 工具链上验证。
 
@@ -62,15 +62,16 @@ cargoy check                               # 压缩后的根因诊断
 
 | 命令 | 用途 |
 |---|---|
-| `cargoy check [--format ai\|json] [--max-errors N] [--include-warnings]` | 带压缩诊断的 `cargo check` |
+| `cargoy check [--format ai\|json] [--max-errors N] [--include-warnings] [--timeout S]` | 带压缩诊断的 `cargo check`（流式读取 stdout，超时或 `SIGINT`/`SIGTERM` 时保留已采集的诊断） |
 | `cargoy clippy ...` | 带压缩诊断的 `cargo clippy` |
 | `cargoy test ...` | 运行 `cargo test`，末尾追加精简的 libtest 摘要（失败项 + `test result:` 行） |
 | `cargoy test --no-run` | 仅编译测试 |
-| `cargoy doctor` | 审计生效配置、wrapper/incremental 冲突、链接器/平台不匹配、工具链问题、worktree target 体积 |
+| `cargoy nextest ...` | 运行 `cargo nextest run`，复用压缩诊断并输出精简摘要（需安装 `cargo-nextest`） |
+| `cargoy doctor [--sizes]` | 自动发现子目录 workspace（如 `src-tauri/Cargo.toml`），审计生效配置、wrapper/incremental 冲突、断链 `target/` 软链、`sccache` 多级缓存健康/命中率、链接器/平台不匹配、工具链问题与 worktree（默认快速跳过递归体积扫描，传 `--sizes` 统计） |
 | `cargoy init --profile local-fast --write` | 增量 ON、`[build] rustc-wrapper = ""`（中和继承来的全局 sccache）、平台自适应链接器、`debug = "line-tables-only"` |
 | `cargoy init --profile multi-worktree --write` | `rustc-wrapper = "sccache"`（从 PATH 解析）、`CARGO_INCREMENTAL = "0"`、按 worktree 隔离 `target/` |
 | `cargoy setup [--dry-run] [--file PATH]` | 在已有的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.github/copilot-instructions.md` 中创建/追加/更新受管的 `<!-- cargoy:managed:start/end -->` 规则块（都不存在时创建 `AGENTS.md`）；块外用户文本保持不变 |
-| `cargoy gc [--apply] [--stale-days N] [--prune]` | 预演/删除陈旧的次级 worktree `target/`（以树内最新文件时间判断陈旧；活跃树遇到新文件即短路并把体积显示为 `skipped`；符号链接 target 跳过；`--apply --prune` 同时执行 `git worktree prune`） |
+| `cargoy gc [--apply] [--stale-days N] [--follow-symlinks-under PATH] [--prune]` | 预演/删除根或子目录 workspace 下陈旧的次级 worktree `target/`（以树内最新文件时间判断陈旧；活跃树遇到新文件即短路并把体积显示为 `skipped`；断链标记为 `[BROKEN]` 且永不删除；符号链接 target 默认跳过，传 `--follow-symlinks-under` 可按白名单纳入并保护共享目标；`--apply --prune` 同时执行 `git worktree prune`） |
 
 `init --write` 遇到非 cargoy 生成的 `.cargo/config.toml` 会拒绝覆盖，需显式加 `--force`。备份不会覆盖旧备份：第一份叫 `config.toml.bak`，之后使用带时间戳的文件名。
 
@@ -91,7 +92,7 @@ cargoy check                               # 压缩后的根因诊断
 - 每条诊断保留与 primary span 对齐的 `^^^` 位置标记、多行 span 最多 2 行续行，以及最多 2 条非 primary span label（以 `note:` 呈现）。
 - `fix` 保留子提示的上下文说明与 rustc 的适用性标注；超长消息与修复内容会被截断。
 - 完全相同的错误（同文件 + 同错误码 + 同消息）会折叠并给出 `@L` 行号提示。位于同一文件、根因（未解析的导入/类型/名字）之后的下游症状（`E0599`/`E0308`/`E0277`/`E0061`）会折叠为 `+N downstream: CODE@Lline`；需要完整清单时加 `--no-cascade-fold`。不同根因绝不合并。
-- `--format json` 返回稳定结构：`schema`（`"cargoy.check/1"`）、`ok`（cargo 失败即为 false，即使没有解析到编译诊断）、`cargo_rc`、`stats`（含 `raw_bytes`、`raw_diagnostic_bytes` 等）、`errors`、`warnings`，诊断条目可附带 `caret`/`context`/`related`/`downstream`，必要时附带 `stderr_tail` / `test_output`。标题栏压缩统计改用仅诊断字节（`raw_diagnostic_bytes`）。
+- `--format json` 返回稳定结构：`schema`（`"cargoy.check/1"`）、`ok`（cargo 失败即为 false，即使没有解析到编译诊断）、`cargo_rc`、`stats`（含 `raw_bytes`、`raw_diagnostic_bytes` 等）、`errors`、`warnings`，诊断条目可附带 `caret`/`context`/`related`/`downstream`，必要时附带可选的 `timed_out` / `interrupted` / `stderr_tail` / `test_output`。标题栏压缩统计改用仅诊断字节（`raw_diagnostic_bytes`）。
 - 即使已解析到编译诊断，cargo 层面的 stderr 错误（如 build script 失败）仍以 `[cargo stderr]` 呈现；去重键同时包含行号与列号。
 - 退出码：成功为 `0`；失败时为 cargo 的退出码（通常 `101`）或 `1`。
 

@@ -7,6 +7,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -620,6 +622,228 @@ class SetupTests(unittest.TestCase):
             rc, _ = self._run(root, files=["docs/AGENT.md"])
             self.assertEqual(rc, 0)
             self.assertTrue((root / "docs" / "AGENT.md").exists())
+
+
+class WorkspaceAndSymlinkTests(unittest.TestCase):
+    @staticmethod
+    def _backdate(path: Path, days: float = 5.0) -> None:
+        old = time.time() - days * 86400
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in dirs + files:
+                os.utime(os.path.join(root, name), (old, old))
+        os.utime(path, (old, old))
+
+    def test_discover_subdirectory_workspace_and_incremental(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tauri = root / "src-tauri"
+            tauri.mkdir()
+            manifest = tauri / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname = "app"\nversion = "0.1.0"\n\n[profile.dev]\nincremental = false\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(cargoy._discover_cargo_root(root, root), tauri)
+            self.assertEqual(cargoy._discover_cargo_root(tauri, root), tauri)
+            env = {"CARGO_HOME": str(root / "cargo_home")}
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("CARGO_INCREMENTAL", None)
+                inc, inc_src = cargoy._effective_incremental([], tauri)
+            self.assertEqual(inc, "0")
+            self.assertEqual(Path(inc_src.split(" [")[0]).resolve(), manifest.resolve())
+
+    def test_broken_target_symlink_detected_in_doctor_and_gc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "Cargo.toml").write_text('[package]\nname = "t"\nversion = "0.1.0"\n', encoding="utf-8")
+            missing = root / "unmounted-ssd" / "t"
+            link = root / "target"
+            try:
+                link.symlink_to(missing)
+            except OSError as exc:
+                self.skipTest(f"symlinks unavailable: {exc}")
+
+            info = cargoy._inspect_target_path(link)
+            self.assertTrue(info["present"])
+            self.assertTrue(info["is_symlink"])
+            self.assertTrue(info["broken"])
+
+            worktrees = [{"path": str(root), "branch": "refs/heads/main"}]
+            env = {"CARGO_HOME": str(root / "cargo_home")}
+            doc_out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                contextlib.redirect_stdout(doc_out),
+            ):
+                os.environ.pop("RUSTC_WRAPPER", None)
+                os.environ.pop("CARGO_INCREMENTAL", None)
+                rc = cargoy.cmd_doctor(argparse.Namespace(dir=str(root), sizes=False))
+            self.assertEqual(rc, 1)
+            self.assertIn("BROKEN TARGET SYMLINK", doc_out.getvalue())
+
+            gc_out = io.StringIO()
+            with (
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                contextlib.redirect_stdout(gc_out),
+            ):
+                rc_gc = cargoy.cmd_gc(
+                    argparse.Namespace(dir=str(root), stale_days=3.0, apply=False, prune=False, follow_symlinks_under=None)
+                )
+            self.assertEqual(rc_gc, 0)
+            self.assertIn("[BROKEN]", gc_out.getvalue())
+            self.assertTrue(link.is_symlink())
+
+    def test_gc_follow_symlinks_under_allowlist_and_shared_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ext_allowed = root / "ext-allowed"
+            ext_other = root / "ext-other"
+            ext_allowed.mkdir()
+            ext_other.mkdir()
+
+            main_wt = root / "main"
+            stale_wt = root / "stale"
+            outside_wt = root / "outside"
+            shared_wt = root / "shared"
+            for d in (main_wt, stale_wt, outside_wt, shared_wt):
+                d.mkdir()
+
+            main_real = ext_allowed / "main-target"
+            stale_real = ext_allowed / "stale-target"
+            outside_real = ext_other / "outside-target"
+            for d, payload in ((main_real, b"m" * 4), (stale_real, b"s" * 7), (outside_real, b"o" * 5)):
+                (d / "debug").mkdir(parents=True)
+                (d / "debug" / "a.bin").write_bytes(payload)
+                self._backdate(d)
+
+            try:
+                (main_wt / "target").symlink_to(main_real)
+                (stale_wt / "target").symlink_to(stale_real)
+                (outside_wt / "target").symlink_to(outside_real)
+                (shared_wt / "target").symlink_to(main_real)
+            except OSError as exc:
+                self.skipTest(f"symlinks unavailable: {exc}")
+
+            worktrees = [
+                {"path": str(main_wt), "branch": "refs/heads/main"},
+                {"path": str(stale_wt), "branch": "refs/heads/stale"},
+                {"path": str(outside_wt), "branch": "refs/heads/outside"},
+                {"path": str(shared_wt), "branch": "refs/heads/shared"},
+            ]
+
+            gc_out = io.StringIO()
+            with (
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                contextlib.redirect_stdout(gc_out),
+            ):
+                rc = cargoy.cmd_gc(
+                    argparse.Namespace(
+                        dir=str(main_wt),
+                        stale_days=3.0,
+                        apply=True,
+                        prune=False,
+                        follow_symlinks_under=[str(ext_allowed)],
+                    )
+                )
+            text = gc_out.getvalue()
+            self.assertEqual(rc, 0, text)
+            self.assertIn("[SYMLINK]", text)
+            self.assertIn("[SHARED]", text)
+            self.assertIn("[STALE ]", text)
+            self.assertFalse(stale_real.exists())
+            self.assertFalse((stale_wt / "target").is_symlink())
+            self.assertTrue(main_real.exists())
+            self.assertTrue(outside_real.exists())
+
+
+class SccacheAndStreamingTests(unittest.TestCase):
+    def test_probe_sccache_stats_parses_multilevel_and_timeout(self) -> None:
+        sample = json.dumps(
+            {
+                "cache_location": "Multi-level (2 levels)",
+                "stats": {
+                    "cache_hits": {"counts": {"Rust": 8}},
+                    "cache_misses": {"counts": {"Rust": 2}},
+                    "cache_timeouts": 1,
+                    "cache_read_errors": 0,
+                    "cache_write_errors": 0,
+                    "cache_errors": {"counts": {}},
+                    "multi_level": [
+                        {"name": "L0 (disk)", "hits": 5, "misses": 5, "write_failures": 0},
+                        {"name": "L1 (s3)", "hits": 3, "misses": 2, "write_failures": 2},
+                    ],
+                },
+            }
+        )
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout=sample, stderr="")
+        with mock.patch("cargoy.subprocess.run", return_value=completed):
+            res = cargoy._probe_sccache_stats("/opt/homebrew/bin/sccache")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["hits"], 8)
+        self.assertEqual(res["misses"], 2)
+        self.assertEqual(res["timeouts"], 1)
+        self.assertEqual(res["levels"][1]["write_failures"], 2)
+
+        with mock.patch(
+            "cargoy.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["sccache"], timeout=2.0),
+        ):
+            res_to = cargoy._probe_sccache_stats("/opt/homebrew/bin/sccache")
+        self.assertFalse(res_to["ok"])
+        self.assertTrue(res_to["timeout"])
+
+    def test_streaming_timeout_preserves_partial_diagnostics(self) -> None:
+        diag = compiler_message(code="E0308", message="mismatched types")
+        script = (
+            "import sys, time\n"
+            f"sys.stdout.write({diag!r} + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(5)\n"
+        )
+        res = cargoy._run_cargo_streaming([sys.executable, "-c", script], timeout=0.4)
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(res["rc"], 124)
+        compressed = cargoy.compress_cargo_json_stream([line.rstrip("\r\n") for line in res["stdout_lines"]])
+        self.assertEqual(len(compressed["errors"]), 1)
+        self.assertEqual(compressed["errors"][0].code, "E0308")
+
+    def test_summarize_nextest_output_and_missing_binary(self) -> None:
+        stderr = (
+            "   Compiling demo v0.1.0\n"
+            "    Finished `test` profile\n"
+            "        FAIL [   0.012s] (1/1) demo boom\n"
+            "     Summary [   0.014s] 1 test run: 0 passed, 1 failed, 0 skipped\n"
+            "error: test run failed\n"
+        )
+        summary = cargoy._summarize_nextest_output(stderr)
+        self.assertFalse(any(line.strip().startswith("Compiling ") for line in summary))
+        self.assertTrue(any("FAIL [" in line for line in summary))
+        self.assertTrue(any("Summary [" in line for line in summary))
+
+        args = argparse.Namespace(
+            stdin=False,
+            cargo_args=[],
+            had_ddash=False,
+            max_errors=10,
+            include_warnings=False,
+            no_cascade_fold=False,
+            no_stats=True,
+            format="ai",
+            timeout=None,
+        )
+        err = io.StringIO()
+        with (
+            mock.patch("cargoy.shutil.which", side_effect=lambda name: "/usr/bin/cargo" if name == "cargo" else None),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = cargoy.cmd_cargo_wrap("nextest", args)
+        self.assertEqual(rc, 127)
+        self.assertIn("cargo-nextest", err.getvalue())
+
+    def test_generate_config_toml_includes_dep_profile_hint(self) -> None:
+        content = cargoy.generate_config_toml("multi-worktree", "macos")
+        self.assertIn('[profile.dev.package."*"]', content)
 
 
 if __name__ == "__main__":

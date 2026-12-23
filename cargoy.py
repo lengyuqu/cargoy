@@ -22,9 +22,11 @@ import json
 import os
 import platform
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +38,7 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 SCHEMA_CHECK = "cargoy.check/1"
 
 # Error codes that frequently cause downstream cascading noise in the same file
@@ -104,7 +106,7 @@ class CompactDiagnostic:
             if self.extra_lines:
                 d["also_lines"] = self.extra_lines[:5]
         if self.downstream:
-            d["downstream"] = [{"code": c, "line": l} for c, l in self.downstream[:10]]
+            d["downstream"] = [{"code": c, "line": ln} for c, ln in self.downstream[:10]]
         return d
 
 
@@ -509,6 +511,221 @@ def _disp_path(p: Path, cwd: Path) -> str:
         return str(p)
 
 
+_SKIP_SCAN_DIRS = frozenset({"target", "node_modules", "build", "dist", "venv", ".venv", "__pycache__"})
+
+
+def _find_current_worktree_root(cwd: Path, worktrees: list[dict[str, str]]) -> Path | None:
+    resolved_cwd = cwd.resolve()
+    matches: list[Path] = []
+    for wt in worktrees:
+        raw = wt.get("path")
+        if not raw:
+            continue
+        wt_path = Path(raw).resolve()
+        if resolved_cwd == wt_path or resolved_cwd.is_relative_to(wt_path):
+            matches.append(wt_path)
+    return max(matches, key=lambda p: len(p.parts)) if matches else None
+
+
+def _manifest_has_workspace(manifest: Path) -> bool:
+    data = _load_toml(manifest)
+    return isinstance(data.get("workspace"), dict)
+
+
+def _discover_cargo_root(cwd: Path, repo_root: Path | None = None) -> Path:
+    """Locate the effective Cargo workspace root from `cwd`.
+
+    Handles running cargoy from a Tauri/monorepo root (e.g. `src-tauri/Cargo.toml`)
+    or from inside a workspace member directory.
+    """
+    cwd = cwd.resolve()
+    bound = repo_root.resolve() if repo_root is not None else None
+    in_repo = bound is not None and (cwd == bound or cwd.is_relative_to(bound))
+
+    if (cwd / "Cargo.toml").is_file():
+        if in_repo and bound is not None and cwd != bound:
+            cur = cwd.parent
+            while True:
+                manifest = cur / "Cargo.toml"
+                if manifest.is_file() and _manifest_has_workspace(manifest):
+                    return cur
+                if cur == bound or cur == cur.parent:
+                    break
+                cur = cur.parent
+        return cwd
+
+    if in_repo and bound is not None:
+        nearest: Path | None = None
+        cur = cwd.parent
+        while cur == bound or cur.is_relative_to(bound):
+            manifest = cur / "Cargo.toml"
+            if manifest.is_file():
+                if _manifest_has_workspace(manifest):
+                    return cur
+                if nearest is None:
+                    nearest = cur
+            if cur == bound or cur == cur.parent:
+                break
+            cur = cur.parent
+        if nearest is not None:
+            return nearest
+
+    children: list[Path] = []
+    try:
+        with os.scandir(cwd) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith(".") or name in _SKIP_SCAN_DIRS:
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                child = Path(entry.path)
+                if (child / "Cargo.toml").is_file():
+                    children.append(child)
+    except OSError:
+        return cwd
+
+    if len(children) == 1:
+        return children[0]
+    if len(children) > 1:
+        ws_children = [c for c in children if _manifest_has_workspace(c / "Cargo.toml")]
+        if len(ws_children) == 1:
+            return ws_children[0]
+        for c in children:
+            if c.name == "src-tauri":
+                return c
+    return cwd
+
+
+def _worktree_target_path(wt_path: Path, cargo_rel: Path) -> Path:
+    if cargo_rel != Path("."):
+        candidate = wt_path / cargo_rel / "target"
+        if candidate.is_symlink() or candidate.exists():
+            return candidate
+        fallback = wt_path / "target"
+        if fallback.is_symlink() or fallback.exists():
+            return fallback
+        return candidate
+    return wt_path / "target"
+
+
+def _inspect_target_path(t_dir: Path) -> dict[str, Any]:
+    """Inspect a `target/` path without letting `exists()` hide broken symlinks."""
+    if t_dir.is_symlink():
+        try:
+            raw_link = os.readlink(t_dir)
+        except OSError:
+            raw_link = ""
+        resolved = t_dir.resolve(strict=False)
+        exists = t_dir.exists()
+        return {
+            "present": True,
+            "is_symlink": True,
+            "broken": not exists,
+            "resolved": resolved,
+            "raw_link": raw_link,
+        }
+    if t_dir.exists():
+        return {
+            "present": True,
+            "is_symlink": False,
+            "broken": False,
+            "resolved": t_dir.resolve(),
+            "raw_link": "",
+        }
+    return {
+        "present": False,
+        "is_symlink": False,
+        "broken": False,
+        "resolved": None,
+        "raw_link": "",
+    }
+
+
+def _is_under_allowed_roots(path: Path, allowed_roots: list[Path]) -> bool:
+    return any(path.is_relative_to(root) and path != root for root in allowed_roots)
+
+
+def _probe_sccache_stats(sccache_bin: str, timeout: float = 2.0) -> dict[str, Any]:
+    """Query `sccache --show-stats --stats-format json` with a bounded timeout."""
+    try:
+        proc = subprocess.run(
+            [sccache_bin, "--show-stats", "--stats-format", "json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "timeout": True, "error": f"timed out after {timeout:.0f}s"}
+    except OSError as exc:
+        return {"ok": False, "timeout": False, "error": str(exc)}
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        low = err.lower()
+        if "--stats-format" in low or "unexpected argument" in low:
+            return {"ok": False, "unsupported": True}
+        first = err.splitlines()[0].strip() if err else f"exit {proc.returncode}"
+        return {"ok": False, "timeout": False, "error": first}
+
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return {"ok": False, "timeout": False, "error": f"invalid JSON: {exc}"}
+
+    if not isinstance(payload, dict):
+        return {"ok": False, "timeout": False, "error": "unexpected stats payload"}
+
+    stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
+
+    def _sum_counts(val: Any) -> int:
+        if isinstance(val, int):
+            return val
+        if isinstance(val, dict):
+            counts = val.get("counts")
+            if isinstance(counts, dict):
+                return sum(int(v) for v in counts.values() if isinstance(v, int))
+        return 0
+
+    raw_levels = stats.get("multi_level") if isinstance(stats.get("multi_level"), list) else []
+    levels: list[dict[str, Any]] = []
+    for lv in raw_levels:
+        if not isinstance(lv, dict):
+            continue
+        levels.append(
+            {
+                "name": str(lv.get("name") or "level"),
+                "hits": int(lv.get("hits") or 0),
+                "misses": int(lv.get("misses") or 0),
+                "write_failures": int(lv.get("write_failures") or 0),
+            }
+        )
+
+    return {
+        "ok": True,
+        "location": str(payload.get("cache_location") or "unknown"),
+        "hits": _sum_counts(stats.get("cache_hits")),
+        "misses": _sum_counts(stats.get("cache_misses")),
+        "timeouts": int(stats.get("cache_timeouts") or 0),
+        "read_errors": int(stats.get("cache_read_errors") or 0),
+        "write_errors": int(stats.get("cache_write_errors") or 0),
+        "cache_errors": _sum_counts(stats.get("cache_errors")),
+        "levels": levels,
+    }
+
+
+def _resolve_wrapper_path(wrapper: str) -> str | None:
+    p = Path(wrapper)
+    if p.is_absolute() or os.sep in wrapper:
+        return str(p) if p.exists() else None
+    return shutil.which(wrapper)
+
+
 # ---------------------------------------------------------------------------
 # doctor
 # ---------------------------------------------------------------------------
@@ -518,6 +735,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     cwd = Path(args.dir).resolve()
     os_key, arch = detect_platform()
     linker = detect_best_linker(os_key)
+    show_sizes = bool(getattr(args, "sizes", False))
 
     rustc = shutil.which("rustc")
     cargo = shutil.which("cargo")
@@ -528,10 +746,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         _, out, _ = run_cmd_capture(["rustc", "--version"])
         rustc_ver = out.strip() or "installed"
 
-    chain = cargo_config_chain(cwd)
+    worktrees = get_git_worktrees(cwd)
+    cur_wt_root = _find_current_worktree_root(cwd, worktrees)
+    cargo_root = _discover_cargo_root(cwd, cur_wt_root)
+    cargo_rel = (
+        cargo_root.relative_to(cur_wt_root)
+        if cur_wt_root is not None and cargo_root.is_relative_to(cur_wt_root)
+        else Path(".")
+    )
+
+    chain = cargo_config_chain(cargo_root)
     wrapper, wrapper_src = _effective_rustc_wrapper(chain)
     ws_wrapper, ws_wrapper_src = _effective_workspace_wrapper(chain)
-    inc_val, inc_src = _effective_incremental(chain, cwd)
+    inc_val, inc_src = _effective_incremental(chain, cargo_root)
     target_dir, target_src = _effective_target_dir(chain)
 
     def _fmt_src(src: str) -> str:
@@ -548,6 +775,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"[cargoy doctor] platform={os_key}/{arch}")
     print(f"  rustc      : {rustc_ver}")
     print(f"  cargo      : {'ok' if cargo else 'missing'}")
+    if cargo_root != cwd:
+        print(f"  workspace  : {_disp_path(cargo_root / 'Cargo.toml', cwd)}")
     print(f"  sccache    : {sccache or 'not installed'}")
     print(f"  linker     : {linker['name']} ({linker['note']})")
     print(f"  wrapper    : {wrapper or '(disabled)'} <- {_fmt_src(wrapper_src)}")
@@ -560,6 +789,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     conflicts: list[str] = []
     advisories: list[str] = []
+    size_cache: dict[Path, int] = {}
+
+    def _cached_size(path: Path) -> int:
+        if path not in size_cache:
+            size_cache[path] = dir_stats(path)[0]
+        return size_cache[path]
+
+    cur_target = cargo_root / "target"
+    cur_target_info = _inspect_target_path(cur_target)
+    if cur_target_info["is_symlink"]:
+        if cur_target_info["broken"]:
+            print(f"  target     : BROKEN symlink -> {cur_target_info['resolved']}")
+            conflicts.append(
+                f"BROKEN TARGET SYMLINK: {_disp_path(cur_target, cwd)} -> `{cur_target_info['resolved']}` "
+                "does not exist; external volume may be unmounted or target dir deleted."
+            )
+        else:
+            sz_suffix = f" ({fmt_bytes(_cached_size(cur_target_info['resolved']))})" if show_sizes else ""
+            print(f"  target     : symlink -> {cur_target_info['resolved']}{sz_suffix}")
 
     wrapper_entries: list[tuple[str, str, str]] = []
     if wrapper:
@@ -579,14 +827,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     inc_off = inc_val in ("0", "false")
 
     missing_reported: set[str] = set()
+    active_sccache_bin: str | None = None
     for w, w_src, kind in sccache_wrappers:
-        if not _wrapper_binary_exists(w):
+        resolved_bin = _resolve_wrapper_path(w)
+        if not resolved_bin:
             if w not in missing_reported:
                 missing_reported.add(w)
                 conflicts.append(
                     f"WRAPPER MISSING: {kind} is `{w}` ({_fmt_src(w_src)}) but the binary was not found. "
                     "Install sccache or disable the wrapper (`cargoy init --profile local-fast --write`)."
                 )
+        elif active_sccache_bin is None:
+            active_sccache_bin = resolved_bin
         if inc_on:
             if w_src.startswith("env "):
                 hint = (
@@ -603,6 +855,43 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"(value {inc_val} from {_fmt_src(inc_src)}). sccache refuses incremental builds "
                 f"(exit 101, zero compiler diagnostics). {hint}"
             )
+    if uses_sccache and active_sccache_bin:
+        probe = _probe_sccache_stats(active_sccache_bin)
+        if probe.get("ok"):
+            hits = int(probe["hits"])
+            misses = int(probe["misses"])
+            total = hits + misses
+            rate = f"{hits / total * 100.0:.1f}%" if total else "-"
+            levels = probe.get("levels") or []
+            levels_str = ""
+            if levels:
+                parts = [f"{lv['name']}: {lv['hits']}/{lv['hits'] + lv['misses']}" for lv in levels]
+                levels_str = f" [{', '.join(parts)}]"
+            print(f"  sccache-cfg: {probe['location']}{levels_str} | hits={hits}/{total} ({rate})")
+            issues: list[str] = []
+            for label, key in (
+                ("timeouts", "timeouts"),
+                ("read_errors", "read_errors"),
+                ("write_errors", "write_errors"),
+                ("cache_errors", "cache_errors"),
+            ):
+                val = int(probe.get(key) or 0)
+                if val > 0:
+                    issues.append(f"{label}={val}")
+            for lv in levels:
+                if lv.get("write_failures", 0) > 0:
+                    issues.append(f"{lv['name']} write_failures={lv['write_failures']}")
+            if issues:
+                advisories.append(
+                    f"sccache reported cache issues ({', '.join(issues)}); check local cache disk or remote "
+                    "backend (e.g. `SCCACHE_ENDPOINT`)."
+                )
+        elif not probe.get("unsupported"):
+            advisories.append(
+                f"sccache health check failed ({probe.get('error', 'unknown error')}); "
+                "daemon or remote backend (e.g. S3) may be unreachable."
+            )
+
     if uses_sccache and not inc_on and not inc_off:
         advisories.append(
             "sccache is active with Cargo's implicit incremental dev builds: sccache only caches the "
@@ -624,17 +913,42 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             f"`{rustc_ver}` (not nightly). Cranelift is nightly-only; keep stable for team/CI reliability."
         )
 
-    worktrees = get_git_worktrees(cwd)
     if len(worktrees) > 1:
         total_target = 0
+        other_broken: list[str] = []
         print(f"  worktrees ({len(worktrees)} detected):")
         for wt in worktrees:
             wt_path = Path(wt["path"])
-            t_dir = wt_path / "target"
-            sz, _ = dir_stats(t_dir)
-            total_target += sz
+            t_dir = _worktree_target_path(wt_path, cargo_rel)
+            info = _inspect_target_path(t_dir)
             branch = wt.get("branch", "detached").replace("refs/heads/", "")
-            print(f"    - {branch:<24} {fmt_bytes(sz):>8}  {wt_path}")
+            if not info["present"]:
+                status_text = "no target"
+            elif info["broken"]:
+                status_text = f"BROKEN -> {info['resolved']}"
+                if cur_wt_root is None or wt_path.resolve() != cur_wt_root:
+                    other_broken.append(f"{branch} ({info['resolved']})")
+            elif info["is_symlink"]:
+                status_text = f"symlink -> {info['resolved']}"
+                if show_sizes:
+                    sz = _cached_size(info["resolved"])
+                    total_target += sz
+                    status_text = f"{fmt_bytes(sz):>8}  {status_text}"
+            else:
+                if show_sizes:
+                    sz = _cached_size(t_dir)
+                    total_target += sz
+                    status_text = f"{fmt_bytes(sz):>8}  target/"
+                else:
+                    status_text = "target/"
+            print(f"    - {branch:<24} {status_text}  {wt_path}")
+        if other_broken:
+            advisories.append(
+                f"{len(other_broken)} worktree(s) have broken target/ symlinks: "
+                + ", ".join(other_broken[:3])
+                + (f" (+{len(other_broken) - 3} more)" if len(other_broken) > 3 else "")
+                + ". External volume may be unmounted."
+            )
         if target_dir:
             conflicts.append(
                 f"MULTI-AGENT LOCK RISK: CARGO_TARGET_DIR=`{target_dir}` ({_fmt_src(target_src)}) is shared across "
@@ -642,8 +956,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "target/ + shared sccache (or per-worktree targets with `cargoy gc`)."
             )
         if not uses_sccache:
+            size_note = f" (total target/ {fmt_bytes(total_target)})" if show_sizes else ""
             advisories.append(
-                f"{len(worktrees)} worktrees detected (total target/ {fmt_bytes(total_target)}) without sccache. "
+                f"{len(worktrees)} worktrees detected{size_note} without sccache. "
                 "Consider `cargoy init --profile multi-worktree --write` to share compiled deps without lock contention."
             )
 
@@ -729,6 +1044,15 @@ def generate_config_toml(profile: str, os_key: str) -> str:
     )
     if os_key == "macos":
         lines.append('split-debuginfo = "unpacked"')
+    lines.extend(
+        [
+            "",
+            "# Optional (usually in Cargo.toml): speed up tests and cut target/ size + SSD writes on large workspaces",
+            '# [profile.dev.package."*"]',
+            "# opt-level = 2",
+            "# debug = false",
+        ]
+    )
     lines.append("")
     return "\n".join(lines)
 
@@ -822,7 +1146,7 @@ SETUP_BLOCK = f"""{SETUP_START}
 ## Rust build workflow (cargoy)
 
 - Prefer `cargoy check` over raw `cargo check` after editing `.rs` files: it returns compact root-cause diagnostics (span labels with expected/found, caret + continuation lines, fix suggestions, downstream cascades folded into the root cause) and hides warnings while errors remain.
-- Use `cargoy clippy --all-targets` and `cargoy test` (add `--no-run` for compile-only) for the same treatment. Pass `--include-warnings` only after errors reach 0. `cargoy check --format json` emits `schema: "cargoy.check/1"`.
+- Use `cargoy clippy --all-targets`, `cargoy test` (add `--no-run` for compile-only), or `cargoy nextest` for the same treatment. Pass `--timeout SECONDS` on long builds to flush partial diagnostics on timeout or interrupt, and `--include-warnings` only after errors reach 0. `cargoy check --format json` emits `schema: "cargoy.check/1"`.
 - Trust the exit code and `ok` field: `FAIL` with `[cargo stderr]` means cargo itself failed (bad manifest, sccache wrapper refusal, build script) even when no compiler diagnostics were parsed.
 - Run `cargoy doctor` to audit effective Cargo config (global vs project sccache/incremental conflicts, linker/OS mismatch, shared `CARGO_TARGET_DIR`). Apply its fix hint, e.g. `cargoy init --profile local-fast --write` (single repo) or `cargoy init --profile multi-worktree --write` (parallel git worktrees with sccache).
 - Never share one `CARGO_TARGET_DIR` across parallel worktree agents; keep per-worktree `target/` and run `cargoy gc --apply` to reclaim stale secondary worktree targets.
@@ -991,7 +1315,7 @@ def compress_cargo_json_stream(
     include_warnings: bool = False,
     fold_cascades: bool = True,
 ) -> dict[str, Any]:
-    raw_bytes = sum(len(l.encode("utf-8")) for l in lines)
+    raw_bytes = sum(len(ln.encode("utf-8")) for ln in lines)
     raw_diagnostic_bytes = 0
     raw_errors = 0
     raw_warnings = 0
@@ -1155,13 +1479,13 @@ def compress_cargo_json_stream(
 
 
 def _tail_lines(text: str, n: int = 15) -> list[str]:
-    lines = [l.rstrip() for l in text.splitlines() if l.strip()]
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     return lines[-n:]
 
 
 def _summarize_test_output(lines: list[str], max_lines: int = 15) -> list[str]:
     """libtest prints its failure blocks and final `test result:` line at the end; keep that tail."""
-    clean = [l.rstrip() for l in lines if l.strip()]
+    clean = [line.rstrip() for line in lines if line.strip()]
     return clean[-max_lines:]
 
 
@@ -1172,6 +1496,9 @@ def render_ai_output(
     stderr_tail: list[str] | None = None,
     test_lines: list[str] | None = None,
     subcmd: str | None = None,
+    timed_out: bool = False,
+    timeout_s: float | None = None,
+    interrupted: bool = False,
 ) -> str:
     items: list[CompactDiagnostic] = res["errors"] + res["warnings"]
     body_lines: list[str] = []
@@ -1207,12 +1534,17 @@ def render_ai_output(
         body_lines.append(f"... +{res['truncated_errors']} more root errors omitted (use --max-errors to expand)")
 
     body = "\n".join(body_lines)
-    tests_failed = bool(test_lines) and cargo_rc not in (None, 0)
-    cargo_failed_without_diag = cargo_rc not in (None, 0) and res["ok"] and not test_lines
-    ok = res["ok"] and cargo_rc in (None, 0)
+    aborted = timed_out or interrupted
+    tests_failed = bool(test_lines) and cargo_rc not in (None, 0) and not aborted
+    cargo_failed_without_diag = cargo_rc not in (None, 0) and res["ok"] and not test_lines and not aborted
+    ok = res["ok"] and cargo_rc in (None, 0) and not aborted
     status = "OK" if ok else "FAIL"
     meta_parts = [f"{len(res['errors'])} root err"]
-    if tests_failed:
+    if timed_out:
+        meta_parts.append(f"timed out after {timeout_s:g}s" if timeout_s is not None else "timed out")
+    elif interrupted:
+        meta_parts.append("interrupted")
+    elif tests_failed:
         meta_parts.append("test run failed")
     elif cargo_failed_without_diag:
         meta_parts.append(f"cargo exited {cargo_rc} with no compiler diagnostics")
@@ -1261,7 +1593,6 @@ LIBTEST_FLAGS = (
     "--ensure-time",
     "--shuffle",
     "--shuffle-seed",
-    "--test-threads",
     "--format",
     "--color",
 )
@@ -1290,12 +1621,153 @@ _STDERR_ERROR_IGNORE_PREFIXES = (
     "error: aborting due to",
     "error: test failed, to rerun",
     "error: build failed",
+    "error: test run failed",
+    "error: command ",
 )
+
+_CARGO_PROGRESS_PREFIXES = (
+    "Compiling ",
+    "Checking ",
+    "Finished ",
+    "Downloading ",
+    "Updating ",
+    "Blocking ",
+    "Fresh ",
+    "Locking ",
+    "Downloaded ",
+    "Adding ",
+    "Removing ",
+)
+
+
+def _summarize_nextest_output(stderr_text: str, max_lines: int = 20) -> list[str]:
+    """Keep concise nextest failure details and summary lines, stripping Cargo progress noise."""
+    cleaned: list[str] = []
+    for raw in stderr_text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith(_CARGO_PROGRESS_PREFIXES):
+            continue
+        cleaned.append(raw.rstrip())
+    return cleaned[-max_lines:]
+
+
+def _stop_process(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+
+
+def _run_cargo_streaming(cmd: list[str], timeout: float | None = None) -> dict[str, Any]:
+    """Run Cargo with line-by-line stdout capture so partial diagnostics survive timeout/interrupt."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    stdout_lines: list[str] = []
+    stderr_chunks: list[str] = []
+    timed_out = False
+    interrupted = False
+    interrupt_sig: int | None = None
+    stop_lock = threading.Lock()
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for err_line in proc.stderr:
+                stderr_chunks.append(err_line)
+        except (OSError, ValueError):
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    timer: threading.Timer | None = None
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        with stop_lock:
+            if proc.poll() is None:
+                timed_out = True
+                _stop_process(proc)
+
+    if timeout is not None and timeout > 0:
+        timer = threading.Timer(timeout, _on_timeout)
+        timer.daemon = True
+        timer.start()
+
+    prev_sigterm = None
+    sigterm_installed = False
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            nonlocal interrupted, interrupt_sig
+            with stop_lock:
+                interrupted = True
+                interrupt_sig = signal.SIGTERM
+                _stop_process(proc)
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        sigterm_installed = True
+
+    try:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                stdout_lines.append(line)
+    except KeyboardInterrupt:
+        with stop_lock:
+            interrupted = True
+            interrupt_sig = getattr(signal, "SIGINT", None)
+            _stop_process(proc)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if sigterm_installed:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        if proc.stdout is not None:
+            proc.stdout.close()
+        stderr_thread.join(timeout=2.0)
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    if timed_out:
+        rc = 124
+    elif interrupted:
+        rc = 143 if interrupt_sig == getattr(signal, "SIGTERM", object()) else 130
+    else:
+        rc = proc.returncode if proc.returncode is not None else 1
+
+    return {
+        "rc": rc,
+        "stdout_lines": stdout_lines,
+        "stderr_text": "".join(stderr_chunks),
+        "timed_out": timed_out,
+        "interrupted": interrupted,
+    }
 
 
 def _stderr_root_errors(text: str) -> list[str]:
     """Extract actionable cargo stderr errors (e.g. build-script failures) when compiler diagnostics exist."""
-    lines = [l.rstrip() for l in text.splitlines() if l.strip()]
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     picked: list[str] = []
     for i, raw in enumerate(lines):
         s = raw.strip()
@@ -1319,6 +1791,9 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
     cargo_rc: int | None = None
     stderr_text = ""
     test_lines: list[str] = []
+    timed_out = False
+    interrupted = False
+    timeout_s = getattr(args, "timeout", None)
 
     if args.stdin:
         lines = sys.stdin.read().splitlines()
@@ -1326,26 +1801,37 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
         if not shutil.which("cargo"):
             print("[cargoy] ERROR: `cargo` not found in PATH.", file=sys.stderr)
             return 127
-        cargo_cmd = ["cargo", subcmd, "--message-format=json"]
-        if subcmd == "test":
-            cargo_args, harness_args = _split_test_args(args.cargo_args, args.had_ddash)
-            cargo_cmd.extend(cargo_args)
-            if harness_args:
-                cargo_cmd.extend(["--", *harness_args])
+        if subcmd == "nextest":
+            if not shutil.which("cargo-nextest"):
+                print(
+                    "[cargoy] ERROR: `cargo-nextest` not found in PATH. "
+                    "Install it (e.g. `cargo binstall cargo-nextest`) or use `cargoy test`.",
+                    file=sys.stderr,
+                )
+                return 127
+            cargo_cmd = ["cargo", "nextest", "run", "--cargo-message-format=json"]
+            if args.had_ddash and "--" not in args.cargo_args:
+                cargo_cmd.extend(["--", *args.cargo_args])
+            else:
+                cargo_cmd.extend(args.cargo_args)
         else:
-            cargo_cmd.extend(args.cargo_args)
-        proc = subprocess.run(
-            cargo_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-        cargo_rc = proc.returncode
-        stderr_text = proc.stderr or ""
-        lines = proc.stdout.splitlines()
+            cargo_cmd = ["cargo", subcmd, "--message-format=json"]
+            if subcmd == "test":
+                cargo_args, harness_args = _split_test_args(args.cargo_args, args.had_ddash)
+                cargo_cmd.extend(cargo_args)
+                if harness_args:
+                    cargo_cmd.extend(["--", *harness_args])
+            else:
+                cargo_cmd.extend(args.cargo_args)
+
+        run_res = _run_cargo_streaming(cargo_cmd, timeout=timeout_s)
+        cargo_rc = run_res["rc"]
+        stderr_text = run_res["stderr_text"]
+        timed_out = bool(run_res["timed_out"])
+        interrupted = bool(run_res["interrupted"])
+        lines = [line.rstrip("\r\n") for line in run_res["stdout_lines"]]
         if subcmd == "test":
-            non_json = [l for l in lines if l.strip() and not l.lstrip().startswith("{")]
+            non_json = [line for line in lines if line.strip() and not line.lstrip().startswith("{")]
             if non_json:
                 test_lines = _summarize_test_output(non_json)
 
@@ -1356,8 +1842,15 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
         fold_cascades=not getattr(args, "no_cascade_fold", False),
     )
 
+    if subcmd == "nextest" and not args.stdin and not res["errors"] and not timed_out and not interrupted:
+        nx_lines = _summarize_nextest_output(stderr_text)
+        if cargo_rc == 0:
+            summary_only = [line for line in nx_lines if "Summary [" in line]
+            test_lines = summary_only[-2:] if summary_only else []
+        else:
+            test_lines = nx_lines
+
     cargo_failed = cargo_rc not in (None, 0)
-    cargo_failed_without_diag = cargo_failed and res["ok"] and not test_lines
     stderr_tail: list[str] = []
     if cargo_failed and not test_lines:
         if res["errors"]:
@@ -1366,8 +1859,10 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
             stderr_tail = _stderr_root_errors(stderr_text)
         else:
             stderr_tail = _tail_lines(stderr_text, 15)
+    if (timed_out or interrupted) and not res["errors"] and not stderr_tail:
+        stderr_tail = _tail_lines(stderr_text, 15)
 
-    ok = res["ok"] and cargo_rc in (None, 0)
+    ok = res["ok"] and cargo_rc in (None, 0) and not timed_out and not interrupted
 
     if args.format == "json":
         payload: dict[str, Any] = {
@@ -1385,6 +1880,10 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
             "errors": [d.to_dict() for d in res["errors"]],
             "warnings": [d.to_dict() for d in res["warnings"]],
         }
+        if timed_out:
+            payload["timed_out"] = True
+        if interrupted:
+            payload["interrupted"] = True
         if stderr_tail:
             payload["stderr_tail"] = stderr_tail
         if test_lines:
@@ -1399,6 +1898,9 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
                 stderr_tail=stderr_tail,
                 test_lines=test_lines,
                 subcmd=subcmd,
+                timed_out=timed_out,
+                timeout_s=timeout_s,
+                interrupted=interrupted,
             )
         )
 
@@ -1423,9 +1925,23 @@ def _prune_hint(prunable_count: int) -> None:
 def cmd_gc(args: argparse.Namespace) -> int:
     cwd = Path(args.dir).resolve()
     worktrees = get_git_worktrees(cwd)
+    cur_wt_root = _find_current_worktree_root(cwd, worktrees)
+    cargo_root = _discover_cargo_root(cwd, cur_wt_root)
+    cargo_rel = (
+        cargo_root.relative_to(cur_wt_root)
+        if cur_wt_root is not None and cargo_root.is_relative_to(cur_wt_root)
+        else Path(".")
+    )
+    allowed_roots = [Path(p).resolve() for p in (getattr(args, "follow_symlinks_under", None) or [])]
+
     if not worktrees:
-        t_dir = cwd / "target"
-        if t_dir.exists():
+        t_dir = cargo_root / "target"
+        info = _inspect_target_path(t_dir)
+        if info["broken"]:
+            print(f"[cargoy gc] Not a multi-worktree repo. Broken target/ symlink: {t_dir} -> {info['resolved']}")
+        elif info["is_symlink"]:
+            print(f"[cargoy gc] Not a multi-worktree repo. Symlinked target/: {t_dir} -> {info['resolved']}")
+        elif info["present"]:
             sz = dir_size_bytes(t_dir)
             print(f"[cargoy gc] Not a multi-worktree repo. Local target/: {fmt_bytes(sz)}")
         else:
@@ -1436,21 +1952,71 @@ def cmd_gc(args: argparse.Namespace) -> int:
     stale_sec = args.stale_days * 86400
     stale_before = now - stale_sec
     reclaimable = 0
-    candidates: list[tuple[Path, str, int, float]] = []
+    # Candidate tuple: (display_path, delete_dir_path, is_symlink, branch, size_bytes, age_days)
+    raw_candidates: list[tuple[Path, Path, bool, str, int, float]] = []
     prunable = [wt for wt in worktrees if wt.get("prunable") == "true"]
+    protected_resolved: set[Path] = set()
+    entries: list[tuple[int, dict[str, str], Path, str, bool, bool, dict[str, Any]]] = []
 
     print(f"[cargoy gc] Scanning {len(worktrees)} worktrees (stale threshold: {args.stale_days}d)...")
     for idx, wt in enumerate(worktrees):
         wt_path = Path(wt["path"])
-        t_dir = wt_path / "target"
+        t_dir = _worktree_target_path(wt_path, cargo_rel)
+        info = _inspect_target_path(t_dir)
         branch = wt.get("branch", "detached").replace("refs/heads/", "")
-        if not t_dir.exists():
-            continue
-        if t_dir.is_symlink():
-            print(f"  [SYMLINK] {branch:<22} {'skip':>8}  {t_dir} (symlinked target dir; never pruned)")
+        if not info["present"]:
             continue
         is_main = idx == 0
         is_prunable = wt.get("prunable") == "true"
+        if info["broken"]:
+            print(f"  [BROKEN] {branch:<22} {'skip':>8}  {t_dir} -> {info['resolved']} (dangling target symlink; never pruned)")
+            continue
+        if is_main and info["resolved"] is not None:
+            protected_resolved.add(info["resolved"])
+        entries.append((idx, wt, t_dir, branch, is_main, is_prunable, info))
+
+    queued_resolved: set[Path] = set()
+    for _idx, _wt, t_dir, branch, is_main, is_prunable, info in entries:
+        resolved = info["resolved"]
+        if info["is_symlink"]:
+            allowed = (
+                bool(allowed_roots)
+                and resolved is not None
+                and resolved.is_dir()
+                and not resolved.is_symlink()
+                and _is_under_allowed_roots(resolved, allowed_roots)
+            )
+            if not allowed:
+                print(
+                    f"  [SYMLINK] {branch:<22} {'skip':>8}  {t_dir} -> {resolved} "
+                    "(symlinked target dir; pass --follow-symlinks-under <root> to include)"
+                )
+                continue
+            if is_main:
+                print(f"  [MAIN  ] {branch:<22} {'kept':>8}  {t_dir} -> {resolved}")
+                continue
+            if resolved in protected_resolved or resolved in queued_resolved:
+                print(
+                    f"  [SHARED] {branch:<22} {'skip':>8}  {t_dir} -> {resolved} "
+                    "(shared with main/another worktree; skipped)"
+                )
+                continue
+            if is_prunable:
+                sz, latest = dir_stats(resolved)
+                is_stale = True
+            else:
+                is_stale, sz, latest = dir_stale_scan(resolved, stale_before)
+            age_days = (now - latest) / 86400.0 if latest else float("inf")
+            status = "STALE" if is_stale else "ACTIVE"
+            size_text = fmt_bytes(sz) if is_stale else "skipped"
+            print(f"  [{status:<6}] {branch:<22} {size_text:>8}  age={age_days:.1f}d  {t_dir} -> {resolved}")
+            if is_stale:
+                queued_resolved.add(resolved)
+                raw_candidates.append((t_dir, resolved, True, branch, sz, age_days))
+            else:
+                protected_resolved.add(resolved)
+            continue
+
         if is_main or is_prunable:
             sz, latest = dir_stats(t_dir)
             is_stale = is_prunable and not is_main
@@ -1460,9 +2026,14 @@ def cmd_gc(args: argparse.Namespace) -> int:
         status = "STALE" if is_stale else ("MAIN" if is_main else "ACTIVE")
         size_text = fmt_bytes(sz) if (is_main or is_stale) else "skipped"
         print(f"  [{status:<6}] {branch:<22} {size_text:>8}  age={age_days:.1f}d  {t_dir}")
-        if is_stale:
-            reclaimable += sz
-            candidates.append((t_dir, branch, sz, age_days))
+        if is_stale and resolved is not None and resolved not in protected_resolved and resolved not in queued_resolved:
+            queued_resolved.add(resolved)
+            raw_candidates.append((t_dir, resolved, False, branch, sz, age_days))
+        elif not is_stale and resolved is not None:
+            protected_resolved.add(resolved)
+
+    candidates = [c for c in raw_candidates if c[1] not in protected_resolved]
+    reclaimable = sum(c[4] for c in candidates)
 
     if not candidates:
         print("[cargoy gc] Nothing stale to clean.")
@@ -1476,23 +2047,49 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     reclaimed = 0
     failed = 0
-    for t_dir, branch, sz, _ in candidates:
-        if t_dir.is_symlink():
-            print(f"  skipped {t_dir} ({branch}): became a symlink")
+    for link_or_dir, delete_path, is_symlink, branch, sz, _ in candidates:
+        if is_symlink:
+            if delete_path.is_symlink() or not _is_under_allowed_roots(delete_path, allowed_roots):
+                print(f"  skipped {link_or_dir} -> {delete_path} ({branch}): outside allowlist or became a symlink")
+                failed += 1
+                continue
+            try:
+                shutil.rmtree(delete_path)
+            except OSError as exc:
+                print(f"  FAILED  {delete_path} ({branch}): {exc}")
+                failed += 1
+                continue
+            if delete_path.exists():
+                print(f"  FAILED  {delete_path} ({branch}): still exists after removal")
+                failed += 1
+                continue
+            if link_or_dir.is_symlink():
+                try:
+                    link_or_dir.unlink()
+                except OSError as exc:
+                    print(f"  WARN    {link_or_dir} ({branch}): target deleted but failed to unlink symlink: {exc}")
+                    failed += 1
+                    continue
+            reclaimed += sz
+            print(f"  removed {delete_path} (unlinked {link_or_dir}, {branch}, {fmt_bytes(sz)})")
+            continue
+
+        if link_or_dir.is_symlink():
+            print(f"  skipped {link_or_dir} ({branch}): became a symlink")
             failed += 1
             continue
         try:
-            shutil.rmtree(t_dir)
+            shutil.rmtree(link_or_dir)
         except OSError as exc:
-            print(f"  FAILED  {t_dir} ({branch}): {exc}")
+            print(f"  FAILED  {link_or_dir} ({branch}): {exc}")
             failed += 1
             continue
-        if t_dir.exists():
-            print(f"  FAILED  {t_dir} ({branch}): still exists after removal")
+        if link_or_dir.exists():
+            print(f"  FAILED  {link_or_dir} ({branch}): still exists after removal")
             failed += 1
             continue
         reclaimed += sz
-        print(f"  removed {t_dir} ({branch}, {fmt_bytes(sz)})")
+        print(f"  removed {link_or_dir} ({branch}, {fmt_bytes(sz)})")
     if getattr(args, "prune", False):
         rc, out, err = run_cmd_capture(["git", "worktree", "prune"], cwd=cwd)
         if rc == 0:
@@ -1526,6 +2123,11 @@ def build_parser() -> argparse.ArgumentParser:
     # doctor
     p_doc = sub.add_parser("doctor", help="Audit effective Cargo config, linker, sccache/incremental conflicts, and worktrees.")
     p_doc.add_argument("--dir", default=".", help="Project directory (default: .)")
+    p_doc.add_argument(
+        "--sizes",
+        action="store_true",
+        help="Compute recursive target/ sizes across worktrees (slower on external/USB disks).",
+    )
     p_doc.set_defaults(func=cmd_doctor)
 
     # init
@@ -1562,11 +2164,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--dry-run", action="store_true", help="Show what would change without writing files.")
     p_setup.set_defaults(func=cmd_setup)
 
-    # check / clippy / test
+    # check / clippy / test / nextest
     for name, desc in (
         ("check", "Run `cargo check` with AI-compressed diagnostics (extra args forwarded to cargo)."),
         ("clippy", "Run `cargo clippy` with AI-compressed diagnostics (extra args forwarded to cargo)."),
         ("test", "Run `cargo test` with AI-compressed diagnostics + concise test summary (use --no-run for compile-only)."),
+        ("nextest", "Run `cargo nextest run` with AI-compressed diagnostics + concise summary (extra args forwarded to nextest)."),
     ):
         pw = sub.add_parser(name, help=desc, allow_abbrev=False)
         pw.add_argument("--format", choices=["ai", "json"], default="ai", help="Output format (default: ai).")
@@ -1578,6 +2181,12 @@ def build_parser() -> argparse.ArgumentParser:
             help="Disable folding downstream errors into a preceding root cause in the same file.",
         )
         pw.add_argument("--no-stats", action="store_true", help="Omit byte/token compression stats.")
+        pw.add_argument(
+            "--timeout",
+            type=float,
+            default=None,
+            help="Abort cargo after N seconds and flush diagnostics collected so far.",
+        )
         pw.add_argument("--stdin", action="store_true", help="Read `cargo --message-format=json` stream from stdin.")
         pw.set_defaults(func=lambda a, _n=name: cmd_cargo_wrap(_n, a))
 
@@ -1586,6 +2195,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("--dir", default=".", help="Repository directory (default: .)")
     p_gc.add_argument("--stale-days", type=float, default=3.0, help="Stale age threshold in days (default: 3).")
     p_gc.add_argument("--apply", action="store_true", help="Actually delete stale worktree target/ dirs.")
+    p_gc.add_argument(
+        "--follow-symlinks-under",
+        action="append",
+        dest="follow_symlinks_under",
+        default=None,
+        help="Allow gc to scan and delete symlinked target/ directories resolving strictly under PATH (repeatable).",
+    )
     p_gc.add_argument(
         "--prune",
         action="store_true",
@@ -1603,7 +2219,7 @@ def main(argv: list[str] | None = None) -> int:
     had_ddash = "--" in raw_argv
     if extras and extras[0] == "--":
         extras = extras[1:]
-    if args.command in ("check", "clippy", "test"):
+    if args.command in ("check", "clippy", "test", "nextest"):
         args.cargo_args = list(extras)
         args.had_ddash = had_ddash
     elif extras:

@@ -143,6 +143,59 @@ class CargoCheckE2ETests(unittest.TestCase):
             self.assertIs(payload["ok"], True)
             self.assertEqual(payload["errors"], [])
 
+    def test_check_timeout_flag_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "crate"
+            root.mkdir()
+            env = _isolated_env(Path(tmp) / "cargo_home")
+            self._make_crate(root, 'fn main() {\n    println!("ok");\n}\n')
+            proc = _run(["check", "--timeout", "30", "--format", "json"], root, env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIs(payload["ok"], True)
+            self.assertNotIn("timed_out", payload)
+
+
+@unittest.skipUnless(
+    shutil.which("cargo") and shutil.which("rustc") and shutil.which("cargo-nextest"),
+    "cargo/rustc/cargo-nextest not installed",
+)
+class CargoNextestE2ETests(unittest.TestCase):
+    def _make_crate(self, root: Path, lib_rs: str) -> None:
+        (root / "src").mkdir(parents=True, exist_ok=True)
+        (root / "Cargo.toml").write_text(MINIMAL_MANIFEST, encoding="utf-8")
+        (root / "src" / "lib.rs").write_text(lib_rs, encoding="utf-8")
+
+    def test_nextest_compile_err_fail_and_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "crate"
+            root.mkdir()
+            env = _isolated_env(Path(tmp) / "cargo_home")
+
+            self._make_crate(root, "pub fn bad() -> String { 1 }\n")
+            proc = _run(["nextest", "--format", "json"], root, env)
+            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["schema"], "cargoy.check/1")
+            self.assertIs(payload["ok"], False)
+            self.assertEqual(payload["errors"][0]["code"], "E0308")
+
+            self._make_crate(root, "#[test]\nfn boom() {\n    assert_eq!(1, 2);\n}\n")
+            proc = _run(["nextest", "--format", "json"], root, env)
+            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIs(payload["ok"], False)
+            joined = "\n".join(payload.get("test_output", []))
+            self.assertIn("FAIL", joined)
+            self.assertIn("Summary", joined)
+
+            self._make_crate(root, "#[test]\nfn ok() {\n    assert_eq!(1, 1);\n}\n")
+            proc = _run(["nextest", "--format", "json"], root, env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIs(payload["ok"], True)
+            self.assertEqual(payload["errors"], [])
+
 
 @unittest.skipUnless(shutil.which("git"), "git not installed")
 class GcCliTests(unittest.TestCase):
