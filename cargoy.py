@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -35,7 +36,7 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SCHEMA_CHECK = "cargoy.check/1"
 
 # Error codes that frequently cause downstream cascading noise in the same file
@@ -235,26 +236,76 @@ def run_cmd_capture(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, 
 
 def dir_stats(path: Path) -> tuple[int, float]:
     """Return (total_bytes, latest_mtime) for a real directory tree, never following symlinks."""
-    total = 0
-    latest = 0.0
     if not path.exists() or path.is_symlink():
         return 0, 0.0
+    total = 0
     try:
         latest = path.stat().st_mtime
     except OSError:
-        pass
-    for root, dirs, files in os.walk(path, followlinks=False):
-        for name in dirs + files:
-            fp = Path(root) / name
-            try:
-                st = fp.lstat()
-            except OSError:
-                continue
-            if name in files and not fp.is_symlink():
-                total += st.st_size
-            if st.st_mtime > latest:
-                latest = st.st_mtime
+        return 0, 0.0
+    stack: list[Path] = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_mtime > latest:
+                        latest = st.st_mtime
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(Path(entry.path))
+                    elif stat.S_ISREG(st.st_mode):
+                        total += st.st_size
+        except OSError:
+            continue
     return total, latest
+
+
+def dir_stale_scan(path: Path, stale_before: float) -> tuple[bool, int, float]:
+    """Check whether a target tree is stale, short-circuiting on the first recent entry.
+
+    Returns (is_stale, total_bytes, latest_mtime). Active trees return as soon as any
+    non-symlink entry (or the root itself) has mtime >= stale_before, with bytes skipped
+    (0). Stale trees are fully walked so the returned size is exact for reporting/deletion.
+    """
+    if not path.exists() or path.is_symlink():
+        return False, 0, 0.0
+    try:
+        root_mtime = path.stat().st_mtime
+    except OSError:
+        return False, 0, 0.0
+    if root_mtime >= stale_before:
+        return False, 0, root_mtime
+    total = 0
+    latest = root_mtime
+    stack: list[Path] = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_mtime >= stale_before:
+                        return False, 0, st.st_mtime
+                    if st.st_mtime > latest:
+                        latest = st.st_mtime
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(Path(entry.path))
+                    elif stat.S_ISREG(st.st_mode):
+                        total += st.st_size
+        except OSError:
+            continue
+    return True, total, latest
 
 
 def dir_size_bytes(path: Path) -> int:
@@ -318,13 +369,6 @@ def _read_cfg(path: Path) -> CargoConfigSource:
     except OSError:
         text = ""
     return CargoConfigSource(path=path, data=_load_toml(path), text=text)
-
-
-def find_cargo_config(cwd: Path) -> Path | None:
-    for p in (cwd / ".cargo" / "config.toml", cwd / ".cargo" / "config"):
-        if p.exists():
-            return p
-    return None
 
 
 def cargo_config_chain(cwd: Path) -> list[CargoConfigSource]:
@@ -759,6 +803,76 @@ def cmd_init(args: argparse.Namespace) -> int:
             "project config. Unset it (or use the multi-worktree profile) or sccache may reject incremental builds.",
             file=sys.stderr,
         )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# setup (agent instruction files)
+# ---------------------------------------------------------------------------
+
+AGENT_GUIDE_FILES = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".cursorrules",
+    ".github/copilot-instructions.md",
+)
+SETUP_START = "<!-- cargoy:managed:start -->"
+SETUP_END = "<!-- cargoy:managed:end -->"
+SETUP_BLOCK = f"""{SETUP_START}
+## Rust build workflow (cargoy)
+
+- Prefer `cargoy check` over raw `cargo check` after editing `.rs` files: it returns compact root-cause diagnostics (span labels with expected/found, caret + continuation lines, fix suggestions, downstream cascades folded into the root cause) and hides warnings while errors remain.
+- Use `cargoy clippy --all-targets` and `cargoy test` (add `--no-run` for compile-only) for the same treatment. Pass `--include-warnings` only after errors reach 0. `cargoy check --format json` emits `schema: "cargoy.check/1"`.
+- Trust the exit code and `ok` field: `FAIL` with `[cargo stderr]` means cargo itself failed (bad manifest, sccache wrapper refusal, build script) even when no compiler diagnostics were parsed.
+- Run `cargoy doctor` to audit effective Cargo config (global vs project sccache/incremental conflicts, linker/OS mismatch, shared `CARGO_TARGET_DIR`). Apply its fix hint, e.g. `cargoy init --profile local-fast --write` (single repo) or `cargoy init --profile multi-worktree --write` (parallel git worktrees with sccache).
+- Never share one `CARGO_TARGET_DIR` across parallel worktree agents; keep per-worktree `target/` and run `cargoy gc --apply` to reclaim stale secondary worktree targets.
+- Full workflow: https://github.com/lengyuqu/cargoy/blob/main/SKILL.md
+{SETUP_END}
+"""
+
+
+def _upsert_guide_block(text: str, block: str = SETUP_BLOCK) -> str:
+    start = text.find(SETUP_START)
+    end = text.find(SETUP_END)
+    if start != -1 and end > start:
+        after = text[end + len(SETUP_END) :].lstrip("\r\n")
+        return text[:start] + block + ("\n" + after if after else "")
+    base = text.rstrip("\r\n")
+    if not base:
+        return block
+    return base + "\n\n" + block
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    cwd = Path(args.dir).resolve()
+    explicit = getattr(args, "files", None) or []
+    if explicit:
+        targets = [Path(f) if Path(f).is_absolute() else cwd / f for f in explicit]
+    else:
+        found = [cwd / rel for rel in AGENT_GUIDE_FILES if (cwd / rel).is_file()]
+        targets = found if found else [cwd / "AGENTS.md"]
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    for target in targets:
+        if target.exists():
+            old = target.read_text(encoding="utf-8", errors="ignore")
+            new = _upsert_guide_block(old)
+            if new == old:
+                action = "unchanged"
+            elif SETUP_START in old:
+                action = "update"
+            else:
+                action = "append"
+        else:
+            new = SETUP_BLOCK
+            action = "create"
+        if dry_run:
+            print(f"[cargoy setup] would {action} {target}")
+            continue
+        if action != "unchanged":
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(new, encoding="utf-8")
+        print(f"[cargoy setup] {action} {target}")
     return 0
 
 
@@ -1298,6 +1412,14 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _prune_hint(prunable_count: int) -> None:
+    if prunable_count > 0:
+        print(
+            f"[cargoy gc] {prunable_count} prunable worktree(s) detected; "
+            "run `git worktree prune` (or `cargoy gc --apply --prune`) to drop stale metadata."
+        )
+
+
 def cmd_gc(args: argparse.Namespace) -> int:
     cwd = Path(args.dir).resolve()
     worktrees = get_git_worktrees(cwd)
@@ -1312,8 +1434,10 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     now = time.time()
     stale_sec = args.stale_days * 86400
+    stale_before = now - stale_sec
     reclaimable = 0
     candidates: list[tuple[Path, str, int, float]] = []
+    prunable = [wt for wt in worktrees if wt.get("prunable") == "true"]
 
     print(f"[cargoy gc] Scanning {len(worktrees)} worktrees (stale threshold: {args.stale_days}d)...")
     for idx, wt in enumerate(worktrees):
@@ -1325,22 +1449,29 @@ def cmd_gc(args: argparse.Namespace) -> int:
         if t_dir.is_symlink():
             print(f"  [SYMLINK] {branch:<22} {'skip':>8}  {t_dir} (symlinked target dir; never pruned)")
             continue
-        sz, latest = dir_stats(t_dir)
-        age_days = (now - latest) / 86400.0 if latest else float("inf")
         is_main = idx == 0
-        is_stale = (not is_main) and ((now - latest) >= stale_sec or wt.get("prunable") == "true")
+        is_prunable = wt.get("prunable") == "true"
+        if is_main or is_prunable:
+            sz, latest = dir_stats(t_dir)
+            is_stale = is_prunable and not is_main
+        else:
+            is_stale, sz, latest = dir_stale_scan(t_dir, stale_before)
+        age_days = (now - latest) / 86400.0 if latest else float("inf")
         status = "STALE" if is_stale else ("MAIN" if is_main else "ACTIVE")
-        print(f"  [{status:<6}] {branch:<22} {fmt_bytes(sz):>8}  age={age_days:.1f}d  {t_dir}")
+        size_text = fmt_bytes(sz) if (is_main or is_stale) else "skipped"
+        print(f"  [{status:<6}] {branch:<22} {size_text:>8}  age={age_days:.1f}d  {t_dir}")
         if is_stale:
             reclaimable += sz
             candidates.append((t_dir, branch, sz, age_days))
 
     if not candidates:
         print("[cargoy gc] Nothing stale to clean.")
+        _prune_hint(len(prunable))
         return 0
 
     if not args.apply:
         print(f"\n[cargoy gc] Dry-run: would reclaim {fmt_bytes(reclaimable)} across {len(candidates)} worktree(s). Pass `--apply` to delete.")
+        _prune_hint(len(prunable))
         return 0
 
     reclaimed = 0
@@ -1362,9 +1493,19 @@ def cmd_gc(args: argparse.Namespace) -> int:
             continue
         reclaimed += sz
         print(f"  removed {t_dir} ({branch}, {fmt_bytes(sz)})")
+    if getattr(args, "prune", False):
+        rc, out, err = run_cmd_capture(["git", "worktree", "prune"], cwd=cwd)
+        if rc == 0:
+            print("[cargoy gc] Ran `git worktree prune` (stale worktree metadata removed).")
+        else:
+            detail = (err or out).strip().splitlines()
+            print(f"[cargoy gc] WARN: `git worktree prune` failed (rc={rc}): {detail[0] if detail else ''}")
+            failed += 1
+    elif prunable:
+        _prune_hint(len(prunable))
     summary = f"[cargoy gc] Reclaimed {fmt_bytes(reclaimed)}."
     if failed:
-        summary += f" {failed} removal(s) failed."
+        summary += f" {failed} operation(s) failed."
     print(summary)
     return 1 if failed else 0
 
@@ -1405,6 +1546,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init.set_defaults(func=cmd_init)
 
+    # setup
+    p_setup = sub.add_parser(
+        "setup",
+        help="Add/update a managed cargoy workflow block in agent instruction files (AGENTS.md, CLAUDE.md, ...).",
+    )
+    p_setup.add_argument("--dir", default=".", help="Project directory (default: .)")
+    p_setup.add_argument(
+        "--file",
+        action="append",
+        dest="files",
+        default=None,
+        help="Target instruction file (repeatable; relative to --dir or absolute).",
+    )
+    p_setup.add_argument("--dry-run", action="store_true", help="Show what would change without writing files.")
+    p_setup.set_defaults(func=cmd_setup)
+
     # check / clippy / test
     for name, desc in (
         ("check", "Run `cargo check` with AI-compressed diagnostics (extra args forwarded to cargo)."),
@@ -1429,6 +1586,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("--dir", default=".", help="Repository directory (default: .)")
     p_gc.add_argument("--stale-days", type=float, default=3.0, help="Stale age threshold in days (default: 3).")
     p_gc.add_argument("--apply", action="store_true", help="Actually delete stale worktree target/ dirs.")
+    p_gc.add_argument(
+        "--prune",
+        action="store_true",
+        help="With --apply, also run `git worktree prune` to drop metadata for missing worktree dirs.",
+    )
     p_gc.set_defaults(func=cmd_gc)
 
     return p

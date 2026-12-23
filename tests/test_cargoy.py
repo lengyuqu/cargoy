@@ -8,6 +8,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -516,6 +517,109 @@ class StderrRootErrorTests(unittest.TestCase):
     def test_summary_errors_are_ignored(self) -> None:
         text = "error: could not compile `x` (bin \"x\") due to 2 previous errors\n"
         self.assertEqual(cargoy._stderr_root_errors(text), [])
+
+
+class StaleScanTests(unittest.TestCase):
+    def test_stale_tree_is_fully_walked_for_exact_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            nested = target / "debug" / "deps"
+            nested.mkdir(parents=True)
+            payload = nested / "a.bin"
+            payload.write_bytes(b"x" * 10)
+            old = time.time() - 5 * 86400
+            for entry in (payload, nested, nested.parent, target):
+                os.utime(entry, (old, old))
+            stale, size, latest = cargoy.dir_stale_scan(target, time.time() - 3 * 86400)
+            self.assertTrue(stale)
+            self.assertEqual(size, 10)
+            self.assertLess(latest, time.time() - 4 * 86400)
+
+    def test_active_tree_short_circuits_and_skips_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            nested = target / "debug"
+            nested.mkdir(parents=True)
+            old_file = nested / "old.bin"
+            old_file.write_bytes(b"x" * 10)
+            fresh_file = nested / "fresh.bin"
+            fresh_file.write_bytes(b"y" * 1)
+            old = time.time() - 5 * 86400
+            for entry in (old_file, nested, target):
+                os.utime(entry, (old, old))
+            stale, size, latest = cargoy.dir_stale_scan(target, time.time() - 3 * 86400)
+            self.assertFalse(stale)
+            self.assertEqual(size, 0)
+            self.assertGreater(latest, time.time() - 60)
+
+
+class SetupTests(unittest.TestCase):
+    def _run(self, root: Path, *, files: list[str] | None = None, dry_run: bool = False) -> tuple[int, str]:
+        args = argparse.Namespace(dir=str(root), files=files, dry_run=dry_run)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cargoy.cmd_setup(args)
+        return rc, out.getvalue()
+
+    def test_creates_agents_md_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rc, out = self._run(root)
+            self.assertEqual(rc, 0)
+            guide = root / "AGENTS.md"
+            self.assertTrue(guide.exists())
+            self.assertIn("create", out)
+            text = guide.read_text(encoding="utf-8")
+            self.assertIn(cargoy.SETUP_START, text)
+            self.assertIn(cargoy.SETUP_END, text)
+            self.assertIn("cargoy check", text)
+            rc, out = self._run(root)
+            self.assertEqual(rc, 0)
+            self.assertIn("unchanged", out)
+            self.assertEqual(guide.read_text(encoding="utf-8"), text)
+
+    def test_appends_to_existing_file_and_updates_managed_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guide = root / "CLAUDE.md"
+            guide.write_text("# My rules\n\nkeep me\n", encoding="utf-8")
+            rc, out = self._run(root)
+            self.assertEqual(rc, 0)
+            self.assertIn("append", out)
+            text = guide.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("# My rules\n\nkeep me\n"))
+            self.assertIn(cargoy.SETUP_START, text)
+
+            # Replace the managed block with stale content and trailing user text.
+            guide.write_text(
+                "intro\n\n" + cargoy.SETUP_START + "\nold block\n" + cargoy.SETUP_END + "\n\nfooter\n",
+                encoding="utf-8",
+            )
+            rc, out = self._run(root)
+            self.assertEqual(rc, 0)
+            self.assertIn("update", out)
+            updated = guide.read_text(encoding="utf-8")
+            self.assertNotIn("old block", updated)
+            self.assertIn("## Rust build workflow (cargoy)", updated)
+            self.assertTrue(updated.startswith("intro\n\n"))
+            self.assertTrue(updated.rstrip().endswith("footer"))
+
+    def test_dry_run_does_not_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rc, out = self._run(root, dry_run=True)
+            self.assertEqual(rc, 0)
+            self.assertIn("would create", out)
+            self.assertFalse((root / "AGENTS.md").exists())
+
+    def test_explicit_relative_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rc, _ = self._run(root, files=["docs/AGENT.md"])
+            self.assertEqual(rc, 0)
+            self.assertTrue((root / "docs" / "AGENT.md").exists())
 
 
 if __name__ == "__main__":

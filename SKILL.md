@@ -4,7 +4,7 @@ description: Run token-efficient Rust check/clippy/test diagnostics and manage w
 compatibility: Requires `cargoy` on PATH (Python 3.11+ for the current script) and cargo/rustc; git for worktree features; sccache for the multi-worktree preset. Harness-agnostic; any shell-capable agent.
 license: MIT OR Apache-2.0
 metadata:
-  version: "0.2.0"
+  version: "0.3.0"
   author: "yuqu"
   last_updated: "2026-12-23"
   agent_created: "true"
@@ -52,10 +52,19 @@ Use `cargoy` instead of raw `cargo check` / `cargo clippy` / `cargo test` to kee
     cargoy init --profile multi-worktree --write
     ```
 
-- **Reclaim stale worktree `target/` disk space** (staleness measured from the newest file inside the tree; symlinked `target/` dirs are skipped and never pruned):
+- **Teach your agent (managed instruction block, idempotent)**:
   ```bash
-  cargoy gc            # dry-run
-  cargoy gc --apply    # delete stale secondary worktree targets
+  cargoy setup --dry-run   # preview which agent files would be created/appended/updated
+  cargoy setup             # writes a managed <!-- cargoy:managed:start/end --> block
+  cargoy setup --file docs/AGENT.md
+  ```
+  Existing `AGENTS.md`/`CLAUDE.md`/`.cursorrules`/`.github/copilot-instructions.md` are updated in place; if none exist, `AGENTS.md` is created. User text outside the managed block is preserved.
+
+- **Reclaim stale worktree `target/` disk space** (staleness measured from the newest file inside the tree; active trees short-circuit on the first recent file and show `skipped` for size; symlinked `target/` dirs are skipped and never pruned):
+  ```bash
+  cargoy gc                  # dry-run
+  cargoy gc --apply          # delete stale secondary worktree targets
+  cargoy gc --apply --prune  # also run `git worktree prune` for missing worktree metadata
   ```
 
 ## Agent Rules

@@ -4,7 +4,7 @@
 
 **面向 AI 编程循环的 Rust 构建工作流 CLI** —— token 高效的诊断压缩、分场景 Cargo 预设、有效配置审计，以及 worktree `target/` 磁盘清理。
 
-> 状态：**早期 MVP（0.2.0）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）分发已在计划中。
+> 状态：**早期 MVP（0.3.0）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）分发已在计划中。
 
 ## 为什么需要它
 
@@ -22,11 +22,18 @@ AI Agent 驱动、或在多个 `git worktree` 之间并行开发时，Rust 的�
 - `PATH` 中有 `cargo` / `rustc`
 - 可选：`git`（worktree 检测与 `gc`）、`sccache`（`multi-worktree` 预设）
 
-已在 macOS（arm64）+ Rust 1.100.1 上验证；Linux 走同一代码路径。Windows 的预设与链接器分支已实现，但尚未实机运行验证。
+已在 macOS（arm64）+ Rust 1.100.1 上验证；CI 在 Ubuntu、macOS、Windows 上运行单测与 CLI 端到端测试。Windows 链接器预设生成尚未在真实 MSVC 工具链上验证。
 
 ## 安装
 
-从源码安装（可用 [uv](https://docs.astral.sh/uv/) 或 pipx 做可编辑安装）：
+用 [uv](https://docs.astral.sh/uv/) 或 pipx 直接从 Git 安装：
+
+```bash
+uv tool install git+https://github.com/lengyuqu/cargoy
+# 或：pipx install git+https://github.com/lengyuqu/cargoy
+```
+
+或克隆源码做可编辑安装：
 
 ```bash
 git clone https://github.com/lengyuqu/cargoy.git
@@ -47,6 +54,7 @@ python3 cargoy.py --version
 cd <你的 Rust 仓库>
 cargoy doctor                              # 只读审计；存在冲突时退出码 1
 cargoy init --profile local-fast --write   # 写入 .cargo/config.toml（非 cargoy 生成的配置需 --force）
+cargoy setup                               # 可选：把受管规则块写入 AGENTS.md/CLAUDE.md
 cargoy check                               # 压缩后的根因诊断
 ```
 
@@ -61,7 +69,8 @@ cargoy check                               # 压缩后的根因诊断
 | `cargoy doctor` | 审计生效配置、wrapper/incremental 冲突、链接器/平台不匹配、工具链问题、worktree target 体积 |
 | `cargoy init --profile local-fast --write` | 增量 ON、`[build] rustc-wrapper = ""`（中和继承来的全局 sccache）、平台自适应链接器、`debug = "line-tables-only"` |
 | `cargoy init --profile multi-worktree --write` | `rustc-wrapper = "sccache"`（从 PATH 解析）、`CARGO_INCREMENTAL = "0"`、按 worktree 隔离 `target/` |
-| `cargoy gc [--apply] [--stale-days N]` | 预演/删除陈旧的次级 worktree `target/`（以树内最新文件时间判断陈旧；符号链接 target 跳过） |
+| `cargoy setup [--dry-run] [--file PATH]` | 在已有的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.github/copilot-instructions.md` 中创建/追加/更新受管的 `<!-- cargoy:managed:start/end -->` 规则块（都不存在时创建 `AGENTS.md`）；块外用户文本保持不变 |
+| `cargoy gc [--apply] [--stale-days N] [--prune]` | 预演/删除陈旧的次级 worktree `target/`（以树内最新文件时间判断陈旧；活跃树遇到新文件即短路并把体积显示为 `skipped`；符号链接 target 跳过；`--apply --prune` 同时执行 `git worktree prune`） |
 
 `init --write` 遇到非 cargoy 生成的 `.cargo/config.toml` 会拒绝覆盖，需显式加 `--force`。备份不会覆盖旧备份：第一份叫 `config.toml.bak`，之后使用带时间戳的文件名。
 
@@ -88,23 +97,24 @@ cargoy check                               # 压缩后的根因诊断
 
 ### 压缩效果
 
-以下为合成探针 crate 的测量（尚非代表性基准）：
+可用 `python3 bench/bench_compression.py` 复现（对含预置错误的临时 crate 运行真实 `cargo`，隔离 `CARGO_HOME`）：
 
-| 场景 | cargo 原始 JSON | `cargoy check` | 降幅 |
-|---|---|---|---|
-| 2 处镜像 `E0308` | 5.9 KB | 169 B | -97.2% |
-| 3 处不同 `E0308` | 8.0 KB | 515 B | -93.7% |
+| 场景 | cargo 原始 JSON | 诊断 JSON | `cargoy` AI 输出 | 降幅 | `cargoy` JSON |
+|---|---:|---:|---:|---:|---:|
+| 2 处镜像 `E0308` | 6553 B | 6506 B | 290 B | -95.5% | 520 B |
+| 3 处不同 `E0308` | 5971 B | 5924 B | 425 B | -92.8% | 703 B |
+| 干净 crate | 895 B | 0 B | 23 B | n/a | 200 B |
 
-可复现的真实仓库基准测试框架（单仓 + 多 worktree）已在计划中。
+同一基准下，作者机器上热缓存单次调用的额外开销约 **+75 ms**（主要来自 Python 解释器启动），这也是编译型分发仍在路线图上的主要原因。真实仓库基准测试框架（单仓 + 多 worktree）仍在计划中。
 
 ## 已知局限
 
-- MVP 为 Python 参考实现；启动开销为几十毫秒，且要求 Python 3.11+。
+- MVP 为 Python 参考实现，要求 Python 3.11+；`bench/` 中热缓存额外开销约 75 ms/次（主要是解释器启动）。
 - 压缩与级联折叠采用启发式规则并刻意保守；更重视完整性而非简洁时可加 `--no-cascade-fold`。
 - `doctor` 使用 `tomllib` 解析 Cargo 配置链；Python < 3.11 时配置审计会静默降级。
 - 暂无 MCP 服务与 watch 模式。
-- Windows 运行时行为尚未验证。
-- 构建脚本或 rustc 失败且没有 `compiler-message` JSON 时，诊断通过 `[cargo stderr]` 原样回传，不做压缩。
+- CI 在 Ubuntu/macOS/Windows 上跑 CLI 端到端测试；Windows 链接器预设生成尚未在真实 MSVC 工具链上验证。
+- 构建脚本或 wrapper 失败且没有 `compiler-message` JSON 时，诊断通过 `[cargo stderr]` 呈现而非压缩；已有编译诊断时也会提取 cargo 层面的 `error:` 行作为补充根因。
 
 ## Agent 技能
 

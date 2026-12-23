@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -91,6 +92,20 @@ class CliContractTests(unittest.TestCase):
             self.assertIn("CONFLICT: sccache wrapper", proc.stdout)
             self.assertIn("incremental: 1", proc.stdout)
 
+    def test_setup_dry_run_and_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _isolated_env(root / "cargo_home")
+            proc = _run(["setup", "--dry-run"], root, env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("would create", proc.stdout)
+            self.assertFalse((root / "AGENTS.md").exists())
+
+            proc = _run(["setup"], root, env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("create", proc.stdout)
+            self.assertTrue((root / "AGENTS.md").exists())
+
 
 @unittest.skipUnless(shutil.which("cargo") and shutil.which("rustc"), "cargo/rustc not installed")
 class CargoCheckE2ETests(unittest.TestCase):
@@ -127,6 +142,65 @@ class CargoCheckE2ETests(unittest.TestCase):
             self.assertEqual(payload["schema"], "cargoy.check/1")
             self.assertIs(payload["ok"], True)
             self.assertEqual(payload["errors"], [])
+
+
+@unittest.skipUnless(shutil.which("git"), "git not installed")
+class GcCliTests(unittest.TestCase):
+    @staticmethod
+    def _backdate(path: Path, days: float = 5.0) -> None:
+        old = time.time() - days * 86400
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in dirs + files:
+                os.utime(os.path.join(root, name), (old, old))
+        os.utime(path, (old, old))
+
+    def _git(self, args: list[str], cwd: Path) -> None:
+        proc = subprocess.run(
+            ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False
+        )
+        if proc.returncode != 0:
+            self.fail(f"git {' '.join(args)} failed: {proc.stderr}")
+
+    def test_gc_stale_active_and_apply_with_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main = root / "repo"
+            main.mkdir()
+            self._git(["init", "-q", "-b", "main"], main)
+            self._git(["config", "user.email", "test@example.com"], main)
+            self._git(["config", "user.name", "test"], main)
+            (main / "f.txt").write_text("hi\n", encoding="utf-8")
+            self._git(["add", "."], main)
+            self._git(["commit", "-qm", "init"], main)
+            feat = root / "repo-feat"
+            self._git(["worktree", "add", "-q", "-b", "feat", str(feat)], main)
+
+            (main / "target" / "debug").mkdir(parents=True)
+            (main / "target" / "debug" / "m.bin").write_bytes(b"m" * 3)
+            feat_target = feat / "target"
+            (feat_target / "debug").mkdir(parents=True)
+            (feat_target / "debug" / "f.bin").write_bytes(b"f" * 5)
+            self._backdate(main / "target")
+            self._backdate(feat_target)
+            env = _isolated_env(root / "cargo_home")
+
+            proc = _run(["gc", "--dir", str(main)], main, env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("[STALE ]", proc.stdout)
+            self.assertIn("would reclaim", proc.stdout)
+
+            (feat_target / "debug" / "fresh.bin").write_bytes(b"n")
+            proc = _run(["gc", "--dir", str(main)], main, env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("[ACTIVE]", proc.stdout)
+            self.assertIn("Nothing stale to clean", proc.stdout)
+
+            self._backdate(feat_target)
+            proc = _run(["gc", "--dir", str(main), "--apply"], main, env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Reclaimed", proc.stdout)
+            self.assertFalse(feat_target.exists())
+            self.assertTrue((main / "target").exists())
 
 
 if __name__ == "__main__":
