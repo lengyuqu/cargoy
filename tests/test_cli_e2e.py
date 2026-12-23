@@ -30,7 +30,14 @@ def _isolated_env(cargo_home: Path) -> dict[str, str]:
     env = os.environ.copy()
     env["CARGO_HOME"] = str(cargo_home)
     env["CARGO_NET_OFFLINE"] = "true"
-    for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_INCREMENTAL", "RUSTFLAGS"):
+    for key in (
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_INCREMENTAL",
+        "RUSTFLAGS",
+        "SCCACHE_ENDPOINT",
+        "NEXTEST_STATUS_LEVEL",
+    ):
         env.pop(key, None)
     return env
 
@@ -96,6 +103,10 @@ class CliContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = _isolated_env(root / "cargo_home")
+            proc = _run(["setup", "--check"], root, env)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("missing", proc.stdout)
+
             proc = _run(["setup", "--dry-run"], root, env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("would create", proc.stdout)
@@ -105,6 +116,19 @@ class CliContractTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("create", proc.stdout)
             self.assertTrue((root / "AGENTS.md").exists())
+
+            proc = _run(["setup", "--check"], root, env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("ok", proc.stdout)
+
+            guide = root / "AGENTS.md"
+            guide.write_text(
+                guide.read_text(encoding="utf-8").replace("cargoy check", "cargoy old"),
+                encoding="utf-8",
+            )
+            proc = _run(["setup", "--check"], root, env)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("outdated", proc.stdout)
 
 
 @unittest.skipUnless(shutil.which("cargo") and shutil.which("rustc"), "cargo/rustc not installed")
@@ -154,6 +178,27 @@ class CargoCheckE2ETests(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertIs(payload["ok"], True)
             self.assertNotIn("timed_out", payload)
+
+    def test_check_discovers_subdirectory_workspace_from_parent_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp) / "app"
+            sub = repo_root / "src-tauri"
+            env = _isolated_env(Path(tmp) / "cargo_home")
+            self._make_crate(
+                sub,
+                'fn main() {\n    let x: String = 1;\n    println!("{}", x);\n}\n',
+            )
+            proc = _run(["check", "--format", "json"], repo_root, env)
+            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIs(payload["ok"], False)
+            self.assertEqual(payload["errors"][0]["code"], "E0308")
+
+            self._make_crate(sub, 'fn main() {\n    println!("ok");\n}\n')
+            proc = _run(["check", "--dir", str(repo_root), "--format", "json"], Path(tmp), env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIs(payload["ok"], True)
 
 
 @unittest.skipUnless(
@@ -254,6 +299,65 @@ class GcCliTests(unittest.TestCase):
             self.assertIn("Reclaimed", proc.stdout)
             self.assertFalse(feat_target.exists())
             self.assertTrue((main / "target").exists())
+
+    def test_gc_merged_and_sweep_build_hashes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main = root / "repo"
+            main.mkdir()
+            self._git(["init", "-q", "-b", "main"], main)
+            self._git(["config", "user.email", "test@example.com"], main)
+            self._git(["config", "user.name", "test"], main)
+            (main / ".gitignore").write_text("target/\n", encoding="utf-8")
+            (main / "f.txt").write_text("base\n", encoding="utf-8")
+            self._git(["add", "."], main)
+            self._git(["commit", "-qm", "init"], main)
+
+            wt_merged_clean = root / "wt-merged-clean"
+            wt_merged_dirty = root / "wt-merged-dirty"
+            wt_unmerged = root / "wt-unmerged"
+            self._git(["worktree", "add", "-q", "-b", "merged-clean", str(wt_merged_clean)], main)
+            self._git(["worktree", "add", "-q", "-b", "merged-dirty", str(wt_merged_dirty)], main)
+            self._git(["worktree", "add", "-q", "-b", "unmerged", str(wt_unmerged)], main)
+
+            # Advance unmerged worktree so it is NOT an ancestor of main
+            (wt_unmerged / "u.txt").write_text("wip\n", encoding="utf-8")
+            self._git(["add", "."], wt_unmerged)
+            self._git(["commit", "-qm", "unmerged commit"], wt_unmerged)
+
+            # Make merged-dirty actually dirty
+            (wt_merged_dirty / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+
+            # Create fresh targets in all three secondary worktrees (not stale by age)
+            for wt_dir in (wt_merged_clean, wt_merged_dirty, wt_unmerged):
+                (wt_dir / "target" / "debug").mkdir(parents=True)
+                (wt_dir / "target" / "debug" / "a.bin").write_bytes(b"z" * 16)
+
+            # Create Cargo 1.100 per-crate build hash dirs in main/target
+            old_hash = main / "target" / "debug" / "build" / "demo" / "0000000000000001"
+            new_hash = main / "target" / "debug" / "build" / "demo" / "0000000000000002"
+            (old_hash / "out").mkdir(parents=True)
+            (old_hash / "out" / "a.bin").write_bytes(b"o" * 32)
+            self._backdate(old_hash, days=5.0)
+            (new_hash / "out").mkdir(parents=True)
+            (new_hash / "out" / "b.bin").write_bytes(b"n" * 8)
+
+            env = _isolated_env(root / "cargo_home")
+            proc = _run(["gc", "--dir", str(main), "--merged", "--sweep-build-hashes"], main, env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("[MERGED]", proc.stdout)
+            self.assertIn("[DIRTY ]", proc.stdout)
+            self.assertIn("would reclaim", proc.stdout)
+            self.assertTrue((wt_merged_clean / "target").exists())
+
+            proc = _run(["gc", "--dir", str(main), "--merged", "--sweep-build-hashes", "--apply"], main, env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Reclaimed", proc.stdout)
+            self.assertFalse((wt_merged_clean / "target").exists())
+            self.assertTrue((wt_merged_dirty / "target").exists())
+            self.assertTrue((wt_unmerged / "target").exists())
+            self.assertFalse(old_hash.exists())
+            self.assertTrue(new_hash.exists())
 
 
 if __name__ == "__main__":

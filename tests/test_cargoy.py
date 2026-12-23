@@ -846,5 +846,312 @@ class SccacheAndStreamingTests(unittest.TestCase):
         self.assertIn('[profile.dev.package."*"]', content)
 
 
+class HardlinkAndGcV05Tests(unittest.TestCase):
+    @staticmethod
+    def _backdate(path: Path, days: float = 5.0) -> None:
+        old = time.time() - days * 86400
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in dirs + files:
+                os.utime(os.path.join(root, name), (old, old))
+        os.utime(path, (old, old))
+
+    def test_dir_stats_and_stale_scan_deduplicate_hardlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            (target / "a").mkdir(parents=True)
+            (target / "b").mkdir(parents=True)
+            src = target / "a" / "shared.o"
+            src.write_bytes(b"x" * 100)
+            dst = target / "b" / "shared.o"
+            try:
+                os.link(src, dst)
+            except OSError as exc:
+                self.skipTest(f"hardlinks unavailable: {exc}")
+            unique = target / "a" / "unique.o"
+            unique.write_bytes(b"y" * 25)
+
+            size, _ = cargoy.dir_stats(target)
+            self.assertEqual(size, 125)
+
+            self._backdate(target, days=5.0)
+            is_stale, stale_size, _ = cargoy.dir_stale_scan(target, time.time() - 3 * 86400)
+            self.assertTrue(is_stale)
+            self.assertEqual(stale_size, 125)
+
+    def test_gc_skips_main_scan_unless_sizes_and_protects_dirty_merged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main_wt = root / "main"
+            clean_wt = root / "clean"
+            dirty_wt = root / "dirty"
+            for d in (main_wt, clean_wt, dirty_wt):
+                (d / "target").mkdir(parents=True)
+            worktrees = [
+                {"path": str(main_wt), "branch": "refs/heads/main"},
+                {"path": str(clean_wt), "branch": "refs/heads/feat-clean"},
+                {"path": str(dirty_wt), "branch": "refs/heads/feat-dirty"},
+            ]
+            with (
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                mock.patch("cargoy._is_worktree_merged", return_value=True),
+                mock.patch(
+                    "cargoy._is_worktree_dirty",
+                    side_effect=lambda p: p.resolve() == dirty_wt.resolve(),
+                ),
+                mock.patch("cargoy.dir_stats", return_value=(1024, time.time())) as m_stats,
+                mock.patch("cargoy.dir_stale_scan", return_value=(False, 0, time.time())),
+            ):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = cargoy.cmd_gc(
+                        argparse.Namespace(
+                            dir=str(main_wt),
+                            stale_days=3.0,
+                            apply=False,
+                            merged=True,
+                            sizes=False,
+                            sweep_build_hashes=False,
+                            prune=False,
+                            follow_symlinks_under=None,
+                        )
+                    )
+                self.assertEqual(rc, 0)
+                text = out.getvalue()
+                self.assertIn("[MAIN  ] main", text)
+                self.assertIn("kept", text)
+                self.assertIn("[MERGED] feat-clean", text)
+                self.assertIn("[DIRTY ] feat-dirty", text)
+                # dir_stats called only for clean_wt, NOT for main_wt when sizes=False
+                self.assertEqual(m_stats.call_count, 1)
+                self.assertEqual(m_stats.call_args[0][0].resolve(), (clean_wt / "target").resolve())
+
+                m_stats.reset_mock()
+                out2 = io.StringIO()
+                with contextlib.redirect_stdout(out2):
+                    cargoy.cmd_gc(
+                        argparse.Namespace(
+                            dir=str(main_wt),
+                            stale_days=3.0,
+                            apply=False,
+                            merged=False,
+                            sizes=True,
+                            sweep_build_hashes=False,
+                            prune=False,
+                            follow_symlinks_under=None,
+                        )
+                    )
+                self.assertEqual(m_stats.call_count, 1)
+                self.assertEqual(m_stats.call_args[0][0].resolve(), (main_wt / "target").resolve())
+
+    def test_scan_stale_build_hashes_keeps_newest_and_ignores_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            build = target / "debug" / "build"
+            # Crate A: two stale hashes -> keep the newer of the two
+            a_old = build / "crate_a" / "0000000000000001"
+            a_new = build / "crate_a" / "0000000000000002"
+            (a_old / "out").mkdir(parents=True)
+            (a_old / "out" / "bin").write_bytes(b"a" * 50)
+            (a_new / "fingerprint").mkdir(parents=True)
+            (a_new / "fingerprint" / "fp").write_bytes(b"b" * 10)
+            self._backdate(a_old, days=10.0)
+            self._backdate(a_new, days=5.0)
+            # Legacy Cargo <1.100 dir should be ignored completely
+            legacy = build / "anyhow-1a34f008b1c7f4b2"
+            (legacy / "out").mkdir(parents=True)
+            (legacy / "out" / "lib").write_bytes(b"l" * 20)
+            self._backdate(legacy, days=10.0)
+            # Single-hash crate should never be returned
+            single = build / "crate_b" / "abcdef0123456789"
+            (single / "out").mkdir(parents=True)
+            (single / "out" / "x").write_bytes(b"c" * 30)
+            self._backdate(single, days=10.0)
+
+            res = cargoy._scan_stale_build_hashes(target, time.time() - 3 * 86400)
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0][1], "crate_a")
+            self.assertEqual(res[0][2], a_old)
+            self.assertEqual(res[0][3], 50)
+
+
+class WrapSubdirAndNextestV05Tests(unittest.TestCase):
+    def _base_args(self, root: Path, cargo_args: list[str] | None = None) -> argparse.Namespace:
+        return argparse.Namespace(
+            dir=str(root),
+            stdin=False,
+            cargo_args=cargo_args or [],
+            had_ddash=False,
+            max_errors=10,
+            include_warnings=False,
+            no_cascade_fold=False,
+            no_stats=True,
+            format="ai",
+            timeout=None,
+        )
+
+    def test_cmd_cargo_wrap_discovers_subdir_workspace_and_respects_manifest_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sub = root / "src-tauri"
+            sub.mkdir()
+            (sub / "Cargo.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\n', encoding="utf-8")
+
+            seen_cwd: list[Path | None] = []
+
+            def fake_stream(cmd: list[str], timeout: float | None = None, cwd: Path | None = None) -> dict[str, object]:
+                seen_cwd.append(cwd)
+                return {"rc": 0, "stdout_lines": [], "stderr_text": "", "timed_out": False, "interrupted": False}
+
+            with (
+                mock.patch("cargoy.shutil.which", return_value="/usr/bin/cargo"),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                mock.patch("cargoy._run_cargo_streaming", side_effect=fake_stream),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                cargoy.cmd_cargo_wrap("check", self._base_args(root))
+                self.assertEqual(seen_cwd[-1], sub)
+
+                cargoy.cmd_cargo_wrap("check", self._base_args(root, ["--manifest-path", "custom/Cargo.toml"]))
+                self.assertEqual(seen_cwd[-1], root)
+
+    def test_nextest_injects_status_level_fail_and_respects_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            seen_cmds: list[list[str]] = []
+
+            def fake_stream(cmd: list[str], timeout: float | None = None, cwd: Path | None = None) -> dict[str, object]:
+                seen_cmds.append(cmd)
+                return {"rc": 0, "stdout_lines": [], "stderr_text": "", "timed_out": False, "interrupted": False}
+
+            with (
+                mock.patch("cargoy.shutil.which", return_value="/usr/bin/tool"),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                mock.patch("cargoy._run_cargo_streaming", side_effect=fake_stream),
+                mock.patch.dict(os.environ, {}, clear=False),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                os.environ.pop("NEXTEST_STATUS_LEVEL", None)
+                cargoy.cmd_cargo_wrap("nextest", self._base_args(root))
+                self.assertIn("--status-level=fail", seen_cmds[-1])
+
+                cargoy.cmd_cargo_wrap("nextest", self._base_args(root, ["--status-level=all"]))
+                self.assertNotIn("--status-level=fail", seen_cmds[-1])
+
+    def test_nextest_preserves_multi_failures_drops_pass_and_keeps_timeout_summary(self) -> None:
+        pass_lines = "\n".join(f"        PASS [   0.001s] ({i}/50) pkg ok_{i}" for i in range(1, 51))
+        fail_block = (
+            f"{pass_lines}\n"
+            "        FAIL [   0.012s] (51/52) pkg first_fail\n"
+            "--- STDERR:              pkg first_fail ---\n"
+            "noise line 1\n"
+            "thread 'first_fail' panicked at src/lib.rs:10:5:\n"
+            "expected foo\n"
+            "        FAIL [   0.015s] (52/52) pkg second_fail\n"
+            "--- STDERR:              pkg second_fail ---\n"
+            "thread 'second_fail' panicked at src/lib.rs:20:5:\n"
+            "assertion `left == right` failed\n"
+            "────────────\n"
+            "     Summary [   1.000s] 52 tests run: 50 passed, 2 failed, 0 skipped\n"
+            "        FAIL [   0.012s] pkg first_fail\n"
+            "        FAIL [   0.015s] pkg second_fail\n"
+            "error: test run failed\n"
+        )
+        summary = cargoy._summarize_nextest_output(fail_block)
+        joined = "\n".join(summary)
+        self.assertNotIn("PASS [", joined)
+        self.assertIn("first_fail", joined)
+        self.assertIn("second_fail", joined)
+        self.assertIn("expected foo", joined)
+        self.assertIn("Summary [", joined)
+        self.assertEqual(sum(1 for ln in summary if "FAIL [" in ln and "first_fail" in ln), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_res = {
+                "rc": 124,
+                "stdout_lines": [],
+                "stderr_text": "        PASS [ 0.01s] pkg ok\n        FAIL [ 0.02s] pkg boom\n",
+                "timed_out": True,
+                "interrupted": False,
+            }
+            out = io.StringIO()
+            with (
+                mock.patch("cargoy.shutil.which", return_value="/usr/bin/tool"),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                mock.patch("cargoy._run_cargo_streaming", return_value=fake_res),
+                contextlib.redirect_stdout(out),
+            ):
+                rc = cargoy.cmd_cargo_wrap("nextest", self._base_args(root))
+            self.assertEqual(rc, 124)
+            text = out.getvalue()
+            self.assertIn("[nextest output]", text)
+            self.assertIn("FAIL [ 0.02s] pkg boom", text)
+            self.assertNotIn("PASS [", text)
+
+
+class DoctorV05AdvisoriesTests(unittest.TestCase):
+    def test_doctor_advises_on_endpoint_capacity_shim_profile_and_guide_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "config.toml").write_text('[build]\nrustc-wrapper = "sccache"\n', encoding="utf-8")
+            (root / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+            inc = root / "target" / "debug" / "incremental"
+            inc.mkdir(parents=True)
+            (inc / "stamp").write_bytes(b"1")
+            (root / "AGENTS.md").write_text(
+                f"{cargoy.SETUP_START}\nold text\n{cargoy.SETUP_END}\n",
+                encoding="utf-8",
+            )
+
+            probe = {
+                "ok": True,
+                "location": 'Multi-level (2 levels)',
+                "cache_size": 28 * 1024**3,
+                "max_cache_size": 30 * 1024**3,
+                "hits": 10,
+                "misses": 2,
+                "timeouts": 0,
+                "read_errors": 0,
+                "write_errors": 0,
+                "cache_errors": 0,
+                "levels": [{"name": "L0 (disk)", "location": 'Local disk: "/tmp/sc"', "hits": 10, "misses": 2, "write_failures": 0}],
+            }
+            env = {
+                "CARGO_HOME": str(root / "cargo_home"),
+                "CARGO_INCREMENTAL": "0",
+                "SCCACHE_ENDPOINT": "http://127.0.0.1:9999",
+            }
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                mock.patch(
+                    "cargoy.shutil.which",
+                    side_effect=lambda name: "/home/u/.local/share/mise/shims/" + name
+                    if name in ("rustc", "cargo")
+                    else "/opt/homebrew/bin/sccache",
+                ),
+                mock.patch("cargoy.run_cmd_capture", return_value=(0, "rustc 1.100.1", "")),
+                mock.patch("cargoy._probe_sccache_stats", return_value=probe),
+                mock.patch("cargoy._probe_endpoint_tcp", return_value=(False, "127.0.0.1:9999 unreachable (refused)")),
+                contextlib.redirect_stdout(out),
+            ):
+                os.environ.pop("RUSTC_WRAPPER", None)
+                os.environ.pop("RUSTC_WORKSPACE_WRAPPER", None)
+                rc = cargoy.cmd_doctor(argparse.Namespace(dir=str(root), sizes=False))
+
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("L0=28.0GB/30.0GB", text)
+            self.assertIn("local disk cache is at", text)
+            self.assertIn("sccache remote endpoint `http://127.0.0.1:9999` is unreachable", text)
+            self.assertIn("version-manager shim", text)
+            self.assertIn("target/debug/incremental/", text)
+            self.assertIn("Cargo.toml lacks `[profile.dev]`", text)
+            self.assertIn("outdated cargoy managed block in AGENTS.md", text)
+
+
 if __name__ == "__main__":
     unittest.main()

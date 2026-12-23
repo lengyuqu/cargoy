@@ -21,13 +21,16 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
@@ -38,7 +41,7 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SCHEMA_CHECK = "cargoy.check/1"
 
 # Error codes that frequently cause downstream cascading noise in the same file
@@ -237,10 +240,14 @@ def run_cmd_capture(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, 
 
 
 def dir_stats(path: Path) -> tuple[int, float]:
-    """Return (total_bytes, latest_mtime) for a real directory tree, never following symlinks."""
+    """Return (total_bytes, latest_mtime) for a real directory tree, never following symlinks.
+
+    Hardlinked regular files sharing the same (st_dev, st_ino) are counted once.
+    """
     if not path.exists() or path.is_symlink():
         return 0, 0.0
     total = 0
+    seen_inodes: set[tuple[int, int]] = set()
     try:
         latest = path.stat().st_mtime
     except OSError:
@@ -262,6 +269,11 @@ def dir_stats(path: Path) -> tuple[int, float]:
                     if stat.S_ISDIR(st.st_mode):
                         stack.append(Path(entry.path))
                     elif stat.S_ISREG(st.st_mode):
+                        if st.st_nlink > 1 and st.st_ino != 0:
+                            inode_key = (st.st_dev, st.st_ino)
+                            if inode_key in seen_inodes:
+                                continue
+                            seen_inodes.add(inode_key)
                         total += st.st_size
         except OSError:
             continue
@@ -273,7 +285,8 @@ def dir_stale_scan(path: Path, stale_before: float) -> tuple[bool, int, float]:
 
     Returns (is_stale, total_bytes, latest_mtime). Active trees return as soon as any
     non-symlink entry (or the root itself) has mtime >= stale_before, with bytes skipped
-    (0). Stale trees are fully walked so the returned size is exact for reporting/deletion.
+    (0). Stale trees are fully walked with hardlink inode deduplication so the returned
+    size aligns with disk usage.
     """
     if not path.exists() or path.is_symlink():
         return False, 0, 0.0
@@ -285,6 +298,7 @@ def dir_stale_scan(path: Path, stale_before: float) -> tuple[bool, int, float]:
         return False, 0, root_mtime
     total = 0
     latest = root_mtime
+    seen_inodes: set[tuple[int, int]] = set()
     stack: list[Path] = [path]
     while stack:
         current = stack.pop()
@@ -304,6 +318,11 @@ def dir_stale_scan(path: Path, stale_before: float) -> tuple[bool, int, float]:
                     if stat.S_ISDIR(st.st_mode):
                         stack.append(Path(entry.path))
                     elif stat.S_ISREG(st.st_mode):
+                        if st.st_nlink > 1 and st.st_ino != 0:
+                            inode_key = (st.st_dev, st.st_ino)
+                            if inode_key in seen_inodes:
+                                continue
+                            seen_inodes.add(inode_key)
                         total += st.st_size
         except OSError:
             continue
@@ -700,15 +719,20 @@ def _probe_sccache_stats(sccache_bin: str, timeout: float = 2.0) -> dict[str, An
         levels.append(
             {
                 "name": str(lv.get("name") or "level"),
+                "location": str(lv.get("location") or ""),
                 "hits": int(lv.get("hits") or 0),
                 "misses": int(lv.get("misses") or 0),
                 "write_failures": int(lv.get("write_failures") or 0),
             }
         )
 
+    cache_size = payload.get("cache_size")
+    max_cache_size = payload.get("max_cache_size")
     return {
         "ok": True,
         "location": str(payload.get("cache_location") or "unknown"),
+        "cache_size": cache_size if isinstance(cache_size, int) else None,
+        "max_cache_size": max_cache_size if isinstance(max_cache_size, int) else None,
         "hits": _sum_counts(stats.get("cache_hits")),
         "misses": _sum_counts(stats.get("cache_misses")),
         "timeouts": int(stats.get("cache_timeouts") or 0),
@@ -717,6 +741,145 @@ def _probe_sccache_stats(sccache_bin: str, timeout: float = 2.0) -> dict[str, An
         "cache_errors": _sum_counts(stats.get("cache_errors")),
         "levels": levels,
     }
+
+
+def _probe_endpoint_tcp(url: str, timeout: float = 0.8) -> tuple[bool, str]:
+    """Check TCP reachability for an HTTP/HTTPS endpoint URL (e.g. SCCACHE_ENDPOINT)."""
+    raw = url.strip()
+    if not raw:
+        return False, "empty endpoint"
+    parsed = urllib.parse.urlparse(raw if "://" in raw else f"http://{raw}")
+    host = parsed.hostname
+    port = parsed.port
+    if port is None:
+        if parsed.scheme == "https":
+            port = 443
+        elif parsed.scheme == "http":
+            port = 80
+    if not host or port is None:
+        return False, f"invalid endpoint URL `{raw}`"
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, ""
+    except OSError as exc:
+        msg = str(exc).strip() or exc.__class__.__name__
+        return False, f"{host}:{port} unreachable ({msg})"
+
+
+def _extract_local_disk_cache_path(levels: list[dict[str, Any]], fallback_location: str) -> Path | None:
+    """Extract local disk cache directory from sccache stats locations or SCCACHE_DIR."""
+    candidates = [str(lv.get("location") or "") for lv in levels] + [fallback_location]
+    for loc in candidates:
+        m = re.search(r'Local disk:\s*"([^"]+)"', loc)
+        if m:
+            return Path(m.group(1)).expanduser()
+        m2 = re.search(r"Local disk:\s*(\S+)", loc)
+        if m2:
+            return Path(m2.group(1).strip('",')).expanduser()
+    env_dir = os.environ.get("SCCACHE_DIR", "").strip()
+    if env_dir and (
+        "disk" in fallback_location.lower()
+        or any("disk" in str(lv.get("name") or "").lower() for lv in levels)
+    ):
+        return Path(env_dir).expanduser()
+    return None
+
+
+def _detect_tool_shim(bin_path: str | None) -> str | None:
+    """Return shim manager name (e.g. `mise`, `asdf`, `vfox`) if bin_path resolves through a shim."""
+    if not bin_path:
+        return None
+    p = Path(bin_path)
+    managers = ("mise", "asdf", "rtx", "vfox")
+    parts_low = [part.lower() for part in p.parts]
+    if "shims" in parts_low:
+        idx = parts_low.index("shims")
+        for part in reversed(parts_low[:idx]):
+            for mgr in managers:
+                if mgr in part:
+                    return mgr
+        return "shim"
+    try:
+        if p.is_symlink():
+            target_name = Path(os.readlink(p)).name.lower()
+            if target_name in managers:
+                return target_name
+    except OSError:
+        pass
+    return None
+
+
+def _is_full_or_unset_debug(val: Any) -> bool:
+    """Return True if a Cargo profile `debug` value is unset or full debug info."""
+    if val is None:
+        return True
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val >= 2
+    if isinstance(val, str):
+        return val.strip().lower() in ("full", "2", "true")
+    return False
+
+
+def _audit_dev_profile(
+    cargo_root: Path, uses_sccache: bool, chain: list[CargoConfigSource] | None = None
+) -> list[str]:
+    """Audit stale `target/debug/incremental` under sccache and unoptimized `[profile.dev]` defaults."""
+    notes: list[str] = []
+    if uses_sccache:
+        inc_dir = cargo_root / "target" / "debug" / "incremental"
+        if inc_dir.is_dir() and not inc_dir.is_symlink():
+            has_entries = False
+            try:
+                with os.scandir(inc_dir) as it:
+                    has_entries = any(True for _ in it)
+            except OSError:
+                has_entries = False
+            if has_entries:
+                notes.append(
+                    "stale `target/debug/incremental/` exists while sccache is active (unused artifacts occupying disk); "
+                    "remove that directory to reclaim space without invalidating the rest of `target/`."
+                )
+
+    manifest = cargo_root / "Cargo.toml"
+    if manifest.is_file() and (_manifest_has_workspace(manifest) or (cargo_root / "target").is_dir()):
+        m = _load_toml(manifest)
+        prof = m.get("profile") if isinstance(m.get("profile"), dict) else {}
+        dev = prof.get("dev") if isinstance(prof.get("dev"), dict) else {}
+        pkg_tbl = dev.get("package") if isinstance(dev.get("package"), dict) else {}
+        pkg_star = pkg_tbl.get("*")
+        debug_val = dev.get("debug")
+        if debug_val is None and chain:
+            for src in chain:
+                c_prof = src.data.get("profile") if isinstance(src.data.get("profile"), dict) else {}
+                c_dev = c_prof.get("dev") if isinstance(c_prof.get("dev"), dict) else {}
+                if "debug" in c_dev:
+                    debug_val = c_dev["debug"]
+                    break
+        if _is_full_or_unset_debug(debug_val) and (not isinstance(pkg_star, dict) or not pkg_star):
+            notes.append(
+                'Cargo.toml lacks `[profile.dev]` size/speed tuning (`debug = "line-tables-only"` and '
+                '`[profile.dev.package."*"]` `debug = false, opt-level = 2`); adding them often cuts `target/` '
+                "size by 50-70% and speeds up tests."
+            )
+    return notes
+
+
+def _guide_drift_files(root: Path, cwd: Path) -> list[str]:
+    """Return agent guide files under `root` whose managed cargoy block is outdated."""
+    drifted: list[str] = []
+    for rel in AGENT_GUIDE_FILES:
+        p = root / rel
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if SETUP_START in text and _upsert_guide_block(text) != text:
+            drifted.append(_disp_path(p, cwd))
+    return drifted
 
 
 def _resolve_wrapper_path(wrapper: str) -> str | None:
@@ -867,7 +1030,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             if levels:
                 parts = [f"{lv['name']}: {lv['hits']}/{lv['hits'] + lv['misses']}" for lv in levels]
                 levels_str = f" [{', '.join(parts)}]"
-            print(f"  sccache-cfg: {probe['location']}{levels_str} | hits={hits}/{total} ({rate})")
+            max_sz = probe.get("max_cache_size")
+            used_bytes = probe.get("cache_size")
+            if used_bytes is None and show_sizes:
+                local_disk_dir = _extract_local_disk_cache_path(levels, probe.get("location", ""))
+                if local_disk_dir is not None and local_disk_dir.is_dir() and not local_disk_dir.is_symlink():
+                    used_bytes = _cached_size(local_disk_dir)
+            cap_str = ""
+            if used_bytes is not None and max_sz and max_sz > 0:
+                cap_pct = used_bytes / max_sz * 100.0
+                cap_str = f" | L0={fmt_bytes(used_bytes)}/{fmt_bytes(max_sz)} ({cap_pct:.1f}%)"
+                if used_bytes / max_sz >= 0.90:
+                    advisories.append(
+                        f"sccache local disk cache is at {cap_pct:.1f}% capacity "
+                        f"({fmt_bytes(used_bytes)} / {fmt_bytes(max_sz)}); eviction will accelerate soon. "
+                        "Raise `SCCACHE_CACHE_SIZE` or clean old cache entries."
+                    )
+            elif max_sz and max_sz > 0:
+                cap_str = f" | max={fmt_bytes(max_sz)}"
+            print(f"  sccache-cfg: {probe['location']}{levels_str} | hits={hits}/{total} ({rate}){cap_str}")
             issues: list[str] = []
             for label, key in (
                 ("timeouts", "timeouts"),
@@ -891,6 +1072,35 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"sccache health check failed ({probe.get('error', 'unknown error')}); "
                 "daemon or remote backend (e.g. S3) may be unreachable."
             )
+
+        endpoint = os.environ.get("SCCACHE_ENDPOINT", "").strip()
+        if endpoint:
+            ep_ok, ep_err = _probe_endpoint_tcp(endpoint)
+            if not ep_ok:
+                advisories.append(
+                    f"sccache remote endpoint `{endpoint}` is unreachable ({ep_err}); "
+                    "remote cache misses/timeouts may slow builds."
+                )
+
+    shims: list[str] = []
+    for tool_name, tool_path in (("rustc", rustc), ("cargo", cargo)):
+        shim_mgr = _detect_tool_shim(tool_path)
+        if shim_mgr:
+            shims.append(f"{tool_name} ({shim_mgr}: {tool_path})")
+    if shims:
+        advisories.append(
+            "Toolchain binary resolves through a version-manager shim (" + ", ".join(shims) + "), "
+            "adding ~200-300ms startup overhead per invocation; put `$CARGO_HOME/bin` ahead of shims in PATH if unwanted."
+        )
+
+    advisories.extend(_audit_dev_profile(cargo_root, uses_sccache, chain=chain))
+
+    guide_root = cur_wt_root or cwd
+    drifted = _guide_drift_files(guide_root, cwd)
+    if drifted:
+        advisories.append(
+            f"outdated cargoy managed block in {', '.join(drifted)}; run `cargoy setup` to update."
+        )
 
     if uses_sccache and not inc_on and not inc_off:
         advisories.append(
@@ -1145,11 +1355,11 @@ SETUP_END = "<!-- cargoy:managed:end -->"
 SETUP_BLOCK = f"""{SETUP_START}
 ## Rust build workflow (cargoy)
 
-- Prefer `cargoy check` over raw `cargo check` after editing `.rs` files: it returns compact root-cause diagnostics (span labels with expected/found, caret + continuation lines, fix suggestions, downstream cascades folded into the root cause) and hides warnings while errors remain.
+- Prefer `cargoy check` over raw `cargo check` after editing `.rs` files: it returns compact root-cause diagnostics (span labels with expected/found, caret + continuation lines, fix suggestions, downstream cascades folded into the root cause) and hides warnings while errors remain. Subdirectory Cargo workspaces (e.g. `src-tauri/Cargo.toml`) are discovered automatically, or pass `--dir PATH`.
 - Use `cargoy clippy --all-targets`, `cargoy test` (add `--no-run` for compile-only), or `cargoy nextest` for the same treatment. Pass `--timeout SECONDS` on long builds to flush partial diagnostics on timeout or interrupt, and `--include-warnings` only after errors reach 0. `cargoy check --format json` emits `schema: "cargoy.check/1"`.
 - Trust the exit code and `ok` field: `FAIL` with `[cargo stderr]` means cargo itself failed (bad manifest, sccache wrapper refusal, build script) even when no compiler diagnostics were parsed.
-- Run `cargoy doctor` to audit effective Cargo config (global vs project sccache/incremental conflicts, linker/OS mismatch, shared `CARGO_TARGET_DIR`). Apply its fix hint, e.g. `cargoy init --profile local-fast --write` (single repo) or `cargoy init --profile multi-worktree --write` (parallel git worktrees with sccache).
-- Never share one `CARGO_TARGET_DIR` across parallel worktree agents; keep per-worktree `target/` and run `cargoy gc --apply` to reclaim stale secondary worktree targets.
+- Run `cargoy doctor` to audit effective Cargo config (global vs project sccache/incremental conflicts, endpoint reachability, `[profile.dev]` bloat, linker/OS mismatch, shared `CARGO_TARGET_DIR`, outdated setup block — verify with `cargoy setup --check`). Apply its fix hint, e.g. `cargoy init --profile local-fast --write` (single repo) or `cargoy init --profile multi-worktree --write` (parallel git worktrees with sccache).
+- Never share one `CARGO_TARGET_DIR` across parallel worktree agents; keep per-worktree `target/` and run `cargoy gc --apply` (add `--merged` for clean merged worktrees, `--sweep-build-hashes` for stale Cargo 1.100 per-crate build hashes) to reclaim space.
 - Full workflow: https://github.com/lengyuqu/cargoy/blob/main/SKILL.md
 {SETUP_END}
 """
@@ -1170,11 +1380,33 @@ def _upsert_guide_block(text: str, block: str = SETUP_BLOCK) -> str:
 def cmd_setup(args: argparse.Namespace) -> int:
     cwd = Path(args.dir).resolve()
     explicit = getattr(args, "files", None) or []
+    found = [cwd / rel for rel in AGENT_GUIDE_FILES if (cwd / rel).is_file()]
     if explicit:
         targets = [Path(f) if Path(f).is_absolute() else cwd / f for f in explicit]
     else:
-        found = [cwd / rel for rel in AGENT_GUIDE_FILES if (cwd / rel).is_file()]
         targets = found if found else [cwd / "AGENTS.md"]
+
+    check_only = bool(getattr(args, "check", False))
+    if check_only:
+        if not explicit and not found:
+            print("[cargoy setup] missing agent instruction file (none of AGENTS.md, CLAUDE.md, ... found)")
+            return 1
+        outdated = False
+        for target in targets:
+            if not target.exists():
+                print(f"[cargoy setup] missing {target}")
+                outdated = True
+                continue
+            old = target.read_text(encoding="utf-8", errors="ignore")
+            if SETUP_START not in old:
+                print(f"[cargoy setup] missing-block {target}")
+                outdated = True
+            elif _upsert_guide_block(old) != old:
+                print(f"[cargoy setup] outdated {target}")
+                outdated = True
+            else:
+                print(f"[cargoy setup] ok {target}")
+        return 1 if outdated else 0
 
     dry_run = bool(getattr(args, "dry_run", False))
     for target in targets:
@@ -1640,17 +1872,146 @@ _CARGO_PROGRESS_PREFIXES = (
 )
 
 
-def _summarize_nextest_output(stderr_text: str, max_lines: int = 20) -> list[str]:
-    """Keep concise nextest failure details and summary lines, stripping Cargo progress noise."""
+_NX_PASS_RE = re.compile(r"^\s*(?:TRY\s+\d+\s+)?PASS\s+\[")
+_NX_EVENT_RE = re.compile(
+    r"^\s*(?:(?P<try>TRY\s+\d+)\s+)?(?P<kind>FAIL|TIMEOUT|LEAK|SLOW|ABORT)\s+\[[^\]]*\]\s+(?:\(\d+/\d+\)\s+)?(?P<rest>.+)$"
+)
+_NX_DIVIDER_RE = re.compile(r"^[\u2500\u2501\-=_]{4,}$")
+_NX_STREAM_RE = re.compile(r"^(?:---|──)\s*(STDOUT|STDERR):(.+?)(?:---|──)?\s*$")
+_NX_PRIORITY_WORDS = ("panicked at", "assertion", "error:", "failed", "left:", "right:", "thread '")
+
+
+def _pick_nextest_detail_lines(raw_lines: list[str], cap: int) -> list[str]:
+    """Pick up to `cap` highest-signal lines from a nextest STDOUT/STDERR failure block."""
+    if cap <= 0 or not raw_lines:
+        return []
+    filtered: list[str] = []
+    for raw in raw_lines:
+        s = raw.strip()
+        if not s or _NX_DIVIDER_RE.match(s):
+            continue
+        if s.startswith("note: run with `RUST_BACKTRACE=1`"):
+            continue
+        filtered.append(raw.rstrip())
+    if not filtered:
+        return []
+
+    chosen_idx: list[int] = []
+    chosen_set: set[int] = set()
+    for i, line in enumerate(filtered):
+        low = line.lower()
+        if any(w in low for w in _NX_PRIORITY_WORDS):
+            if i not in chosen_set:
+                chosen_idx.append(i)
+                chosen_set.add(i)
+            # Keep the panic message line immediately following `panicked at ...`.
+            if "panicked at" in low and i + 1 < len(filtered) and (i + 1) not in chosen_set:
+                chosen_idx.append(i + 1)
+                chosen_set.add(i + 1)
+        if len(chosen_idx) >= cap:
+            break
+
+    if len(chosen_idx) < cap:
+        for i in range(len(filtered)):
+            if i not in chosen_set:
+                chosen_idx.append(i)
+                chosen_set.add(i)
+                if len(chosen_idx) >= cap:
+                    break
+
+    chosen_idx.sort()
+    return [_truncate(filtered[i], 200) for i in chosen_idx[:cap]]
+
+
+def _summarize_nextest_output(stderr_text: str, max_lines: int = 30) -> list[str]:
+    """Keep all nextest failure/slow/timeout headlines, key detail snippets, and summary lines."""
     cleaned: list[str] = []
+    events: list[str] = []
+    seen_event_keys: set[tuple[str, str]] = set()
+    blocks: list[tuple[str, list[str]]] = []
+    summary_lines: list[str] = []
+    cur_block: tuple[str, list[str]] | None = None
+
     for raw in stderr_text.splitlines():
         s = raw.strip()
         if not s:
             continue
         if s.startswith(_CARGO_PROGRESS_PREFIXES):
             continue
+        if _NX_PASS_RE.match(s):
+            cur_block = None
+            continue
         cleaned.append(raw.rstrip())
-    return cleaned[-max_lines:]
+        if _NX_DIVIDER_RE.match(s):
+            cur_block = None
+            continue
+
+        m_evt = _NX_EVENT_RE.match(s)
+        if m_evt:
+            cur_block = None
+            try_pfx = (m_evt.group("try") or "").strip()
+            kind = f"{try_pfx} {m_evt.group('kind')}".strip()
+            key = (kind, m_evt.group("rest").strip())
+            if key not in seen_event_keys:
+                seen_event_keys.add(key)
+                events.append(raw.rstrip())
+            continue
+
+        if s.startswith(("Summary [", "Canceling due to")) or s == "error: test run failed":
+            cur_block = None
+            summary_lines.append(raw.rstrip())
+            continue
+
+        m_stream = _NX_STREAM_RE.match(s)
+        if m_stream:
+            buf: list[str] = []
+            cur_block = (raw.rstrip(), buf)
+            blocks.append(cur_block)
+            continue
+
+        if cur_block is not None:
+            cur_block[1].append(raw.rstrip())
+
+    if not events and not summary_lines:
+        return cleaned[-max_lines:]
+
+    kept_summary = summary_lines[-4:]
+    rem_budget = max(1, max_lines - len(kept_summary))
+
+    if len(events) > rem_budget:
+        if rem_budget >= 2:
+            omitted = len(events) - (rem_budget - 1)
+            out = events[: rem_budget - 1] + [f"... (+{omitted} more test events omitted)"]
+        else:
+            out = events[:rem_budget]
+        return out + kept_summary
+
+    out = list(events)
+    detail_budget = rem_budget - len(events)
+    nonempty_blocks = [(hdr, buf) for hdr, buf in blocks if _pick_nextest_detail_lines(buf, 1)]
+    if detail_budget > 0 and nonempty_blocks:
+        per_block = min(5, max(1, detail_budget // len(nonempty_blocks)))
+        if detail_budget < len(nonempty_blocks):
+            per_block = 1
+        used_detail = 0
+        for hdr, buf in nonempty_blocks:
+            left = detail_budget - used_detail
+            if left <= 0:
+                break
+            take = min(per_block, left)
+            if take >= 2:
+                snippets = _pick_nextest_detail_lines(buf, take - 1)
+                if snippets:
+                    out.append(hdr)
+                    out.extend(snippets)
+                    used_detail += 1 + len(snippets)
+            else:
+                snippets = _pick_nextest_detail_lines(buf, 1)
+                if snippets:
+                    out.extend(snippets)
+                    used_detail += len(snippets)
+
+    return out + kept_summary
 
 
 def _stop_process(proc: subprocess.Popen[str]) -> None:
@@ -1662,10 +2023,13 @@ def _stop_process(proc: subprocess.Popen[str]) -> None:
         return
 
 
-def _run_cargo_streaming(cmd: list[str], timeout: float | None = None) -> dict[str, Any]:
+def _run_cargo_streaming(
+    cmd: list[str], timeout: float | None = None, cwd: Path | None = None
+) -> dict[str, Any]:
     """Run Cargo with line-by-line stdout capture so partial diagnostics survive timeout/interrupt."""
     proc = subprocess.Popen(
         cmd,
+        cwd=str(cwd) if cwd else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1787,6 +2151,10 @@ def _stderr_root_errors(text: str) -> list[str]:
     return picked[:8]
 
 
+def _has_manifest_path_arg(cargo_args: list[str]) -> bool:
+    return any(a == "--manifest-path" or a.startswith("--manifest-path=") for a in cargo_args)
+
+
 def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
     cargo_rc: int | None = None
     stderr_text = ""
@@ -1801,6 +2169,14 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
         if not shutil.which("cargo"):
             print("[cargoy] ERROR: `cargo` not found in PATH.", file=sys.stderr)
             return 127
+        cwd = Path(getattr(args, "dir", ".")).resolve()
+        if _has_manifest_path_arg(args.cargo_args):
+            run_cwd = cwd
+        else:
+            worktrees = get_git_worktrees(cwd)
+            cur_wt_root = _find_current_worktree_root(cwd, worktrees)
+            run_cwd = _discover_cargo_root(cwd, cur_wt_root)
+
         if subcmd == "nextest":
             if not shutil.which("cargo-nextest"):
                 print(
@@ -1810,6 +2186,12 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
                 )
                 return 127
             cargo_cmd = ["cargo", "nextest", "run", "--cargo-message-format=json"]
+            has_status_level = (
+                any(a == "--status-level" or a.startswith("--status-level=") for a in args.cargo_args)
+                or "NEXTEST_STATUS_LEVEL" in os.environ
+            )
+            if not has_status_level:
+                cargo_cmd.append("--status-level=fail")
             if args.had_ddash and "--" not in args.cargo_args:
                 cargo_cmd.extend(["--", *args.cargo_args])
             else:
@@ -1824,7 +2206,7 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
             else:
                 cargo_cmd.extend(args.cargo_args)
 
-        run_res = _run_cargo_streaming(cargo_cmd, timeout=timeout_s)
+        run_res = _run_cargo_streaming(cargo_cmd, timeout=timeout_s, cwd=run_cwd)
         cargo_rc = run_res["rc"]
         stderr_text = run_res["stderr_text"]
         timed_out = bool(run_res["timed_out"])
@@ -1842,9 +2224,9 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
         fold_cascades=not getattr(args, "no_cascade_fold", False),
     )
 
-    if subcmd == "nextest" and not args.stdin and not res["errors"] and not timed_out and not interrupted:
+    if subcmd == "nextest" and not args.stdin and not res["errors"]:
         nx_lines = _summarize_nextest_output(stderr_text)
-        if cargo_rc == 0:
+        if cargo_rc == 0 and not timed_out and not interrupted:
             summary_only = [line for line in nx_lines if "Summary [" in line]
             test_lines = summary_only[-2:] if summary_only else []
         else:
@@ -1859,7 +2241,7 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
             stderr_tail = _stderr_root_errors(stderr_text)
         else:
             stderr_tail = _tail_lines(stderr_text, 15)
-    if (timed_out or interrupted) and not res["errors"] and not stderr_tail:
+    if (timed_out or interrupted) and not res["errors"] and not stderr_tail and not test_lines:
         stderr_tail = _tail_lines(stderr_text, 15)
 
     ok = res["ok"] and cargo_rc in (None, 0) and not timed_out and not interrupted
@@ -1914,6 +2296,117 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _git_main_ref(worktrees: list[dict[str, str]]) -> str:
+    if not worktrees:
+        return "HEAD"
+    wt0 = worktrees[0]
+    return wt0.get("branch") or wt0.get("head") or "HEAD"
+
+
+def _is_worktree_merged(cwd: Path, wt: dict[str, str], main_ref: str) -> bool:
+    wt_ref = wt.get("branch") or wt.get("head") or ""
+    if not wt_ref or wt_ref == main_ref:
+        return False
+    rc, _, _ = run_cmd_capture(["git", "merge-base", "--is-ancestor", wt_ref, main_ref], cwd=cwd)
+    return rc == 0
+
+
+def _is_worktree_dirty(wt_path: Path) -> bool | None:
+    if not wt_path.is_dir():
+        return None
+    rc, out, _ = run_cmd_capture(["git", "status", "--porcelain"], cwd=wt_path)
+    if rc != 0:
+        return None
+    return bool(out.strip())
+
+
+def _scan_stale_build_hashes(
+    target_dir: Path, stale_before: float
+) -> list[tuple[str, str, Path, int, float]]:
+    """Scan Cargo 1.100 per-crate build hash dirs (`target/<profile>/build/<crate>/<16hex>`).
+
+    Always keeps the newest hash directory per crate (even when all are older than `stale_before`)
+    and ignores legacy `<crate>-<16hex>` directories as well as symlinks.
+    Returns list of (profile_name, crate_name, hash_dir, size_bytes, age_days).
+    """
+    if not target_dir.is_dir() or target_dir.is_symlink():
+        return []
+    now = time.time()
+    results: list[tuple[str, str, Path, int, float]] = []
+    try:
+        prof_entries = list(os.scandir(target_dir))
+    except OSError:
+        return []
+
+    for prof_entry in prof_entries:
+        if prof_entry.name.startswith("."):
+            continue
+        try:
+            if prof_entry.is_symlink() or not prof_entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        build_dir = Path(prof_entry.path) / "build"
+        if not build_dir.is_dir() or build_dir.is_symlink():
+            continue
+        try:
+            crate_entries = list(os.scandir(build_dir))
+        except OSError:
+            continue
+        for crate_entry in crate_entries:
+            try:
+                if crate_entry.is_symlink() or not crate_entry.is_dir(follow_symlinks=False):
+                    continue
+                sub_entries = list(os.scandir(crate_entry.path))
+            except OSError:
+                continue
+
+            hash_dirs: list[Path] = []
+            for h_entry in sub_entries:
+                if not _HEX16_RE.match(h_entry.name):
+                    continue
+                try:
+                    if h_entry.is_symlink() or not h_entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                h_path = Path(h_entry.path)
+                fp_dir = h_path / "fingerprint"
+                out_dir = h_path / "out"
+                has_fp = fp_dir.is_dir() and not fp_dir.is_symlink()
+                has_out = out_dir.is_dir() and not out_dir.is_symlink()
+                if has_fp or has_out:
+                    hash_dirs.append(h_path)
+
+            if len(hash_dirs) <= 1:
+                continue
+
+            scanned: list[tuple[bool, Path, int, float]] = []
+            any_active = False
+            for h_path in hash_dirs:
+                is_stale, sz, latest = dir_stale_scan(h_path, stale_before)
+                if not is_stale:
+                    any_active = True
+                scanned.append((is_stale, h_path, sz, latest))
+
+            stale_items = [item for item in scanned if item[0]]
+            if not stale_items:
+                continue
+            if not any_active and len(stale_items) == len(hash_dirs):
+                newest = max(stale_items, key=lambda item: item[3])
+                stale_items = [item for item in stale_items if item[1] != newest[1]]
+
+            for _, h_path, sz, latest in stale_items:
+                age_days = (now - latest) / 86400.0 if latest else float("inf")
+                results.append((prof_entry.name, crate_entry.name, h_path, sz, age_days))
+
+    results.sort(key=lambda r: (-r[3], r[0], r[1], str(r[2])))
+    return results
+
+
 def _prune_hint(prunable_count: int) -> None:
     if prunable_count > 0:
         print(
@@ -1933,6 +2426,18 @@ def cmd_gc(args: argparse.Namespace) -> int:
         else Path(".")
     )
     allowed_roots = [Path(p).resolve() for p in (getattr(args, "follow_symlinks_under", None) or [])]
+    include_merged = bool(getattr(args, "merged", False))
+    show_sizes = bool(getattr(args, "sizes", False))
+    sweep_hashes = bool(getattr(args, "sweep_build_hashes", False))
+
+    now = time.time()
+    stale_sec = args.stale_days * 86400
+    stale_before = now - stale_sec
+
+    # Candidate tuple: (display_path, delete_dir_path, is_symlink, branch, size_bytes, age_days)
+    raw_candidates: list[tuple[Path, Path, bool, str, int, float]] = []
+    prunable: list[dict[str, str]] = []
+    has_secondary_targets = False
 
     if not worktrees:
         t_dir = cargo_root / "target"
@@ -1946,121 +2451,201 @@ def cmd_gc(args: argparse.Namespace) -> int:
             print(f"[cargoy gc] Not a multi-worktree repo. Local target/: {fmt_bytes(sz)}")
         else:
             print("[cargoy gc] No git worktrees or target/ directory found.")
-        return 0
+        if not sweep_hashes:
+            return 0
+    else:
+        prunable = [wt for wt in worktrees if wt.get("prunable") == "true"]
+        main_ref = _git_main_ref(worktrees)
+        protected_resolved: set[Path] = set()
+        entries: list[tuple[int, dict[str, str], Path, str, bool, bool, dict[str, Any]]] = []
 
-    now = time.time()
-    stale_sec = args.stale_days * 86400
-    stale_before = now - stale_sec
-    reclaimable = 0
-    # Candidate tuple: (display_path, delete_dir_path, is_symlink, branch, size_bytes, age_days)
-    raw_candidates: list[tuple[Path, Path, bool, str, int, float]] = []
-    prunable = [wt for wt in worktrees if wt.get("prunable") == "true"]
-    protected_resolved: set[Path] = set()
-    entries: list[tuple[int, dict[str, str], Path, str, bool, bool, dict[str, Any]]] = []
-
-    print(f"[cargoy gc] Scanning {len(worktrees)} worktrees (stale threshold: {args.stale_days}d)...")
-    for idx, wt in enumerate(worktrees):
-        wt_path = Path(wt["path"])
-        t_dir = _worktree_target_path(wt_path, cargo_rel)
-        info = _inspect_target_path(t_dir)
-        branch = wt.get("branch", "detached").replace("refs/heads/", "")
-        if not info["present"]:
-            continue
-        is_main = idx == 0
-        is_prunable = wt.get("prunable") == "true"
-        if info["broken"]:
-            print(f"  [BROKEN] {branch:<22} {'skip':>8}  {t_dir} -> {info['resolved']} (dangling target symlink; never pruned)")
-            continue
-        if is_main and info["resolved"] is not None:
-            protected_resolved.add(info["resolved"])
-        entries.append((idx, wt, t_dir, branch, is_main, is_prunable, info))
-
-    queued_resolved: set[Path] = set()
-    for _idx, _wt, t_dir, branch, is_main, is_prunable, info in entries:
-        resolved = info["resolved"]
-        if info["is_symlink"]:
-            allowed = (
-                bool(allowed_roots)
-                and resolved is not None
-                and resolved.is_dir()
-                and not resolved.is_symlink()
-                and _is_under_allowed_roots(resolved, allowed_roots)
-            )
-            if not allowed:
+        mode_bits = [f"stale threshold: {args.stale_days}d"]
+        if include_merged:
+            mode_bits.append("merged=on")
+        print(f"[cargoy gc] Scanning {len(worktrees)} worktrees ({', '.join(mode_bits)})...")
+        for idx, wt in enumerate(worktrees):
+            wt_path = Path(wt["path"])
+            t_dir = _worktree_target_path(wt_path, cargo_rel)
+            info = _inspect_target_path(t_dir)
+            branch = wt.get("branch", "detached").replace("refs/heads/", "")
+            if not info["present"]:
+                continue
+            is_main = idx == 0
+            is_prunable = wt.get("prunable") == "true"
+            if not is_main:
+                has_secondary_targets = True
+            if info["broken"]:
                 print(
-                    f"  [SYMLINK] {branch:<22} {'skip':>8}  {t_dir} -> {resolved} "
-                    "(symlinked target dir; pass --follow-symlinks-under <root> to include)"
+                    f"  [BROKEN] {branch:<22} {'skip':>8}  {t_dir} -> {info['resolved']} "
+                    "(dangling target symlink; never pruned)"
                 )
                 continue
+            if is_main and info["resolved"] is not None:
+                protected_resolved.add(info["resolved"])
+            entries.append((idx, wt, t_dir, branch, is_main, is_prunable, info))
+
+        queued_resolved: set[Path] = set()
+        for _idx, wt, t_dir, branch, is_main, is_prunable, info in entries:
+            resolved = info["resolved"]
+            wt_path = Path(wt["path"])
+            is_sym = bool(info["is_symlink"])
+            if is_sym:
+                allowed = (
+                    bool(allowed_roots)
+                    and resolved is not None
+                    and resolved.is_dir()
+                    and not resolved.is_symlink()
+                    and _is_under_allowed_roots(resolved, allowed_roots)
+                )
+                if not allowed:
+                    print(
+                        f"  [SYMLINK] {branch:<22} {'skip':>8}  {t_dir} -> {resolved} "
+                        "(symlinked target dir; pass --follow-symlinks-under <root> to include)"
+                    )
+                    continue
+            scan_path = resolved if is_sym else t_dir
+            loc_str = f"{t_dir} -> {resolved}" if is_sym else f"{t_dir}"
+
             if is_main:
-                print(f"  [MAIN  ] {branch:<22} {'kept':>8}  {t_dir} -> {resolved}")
+                if show_sizes:
+                    sz, latest = dir_stats(scan_path)
+                    age_days = (now - latest) / 86400.0 if latest else float("inf")
+                    print(f"  [MAIN  ] {branch:<22} {fmt_bytes(sz):>8}  age={age_days:.1f}d  {loc_str}")
+                else:
+                    print(f"  [MAIN  ] {branch:<22} {'kept':>8}  {loc_str}")
                 continue
-            if resolved in protected_resolved or resolved in queued_resolved:
+
+            if resolved is not None and (resolved in protected_resolved or resolved in queued_resolved):
                 print(
-                    f"  [SHARED] {branch:<22} {'skip':>8}  {t_dir} -> {resolved} "
+                    f"  [SHARED] {branch:<22} {'skip':>8}  {loc_str} "
                     "(shared with main/another worktree; skipped)"
                 )
                 continue
+
             if is_prunable:
-                sz, latest = dir_stats(resolved)
-                is_stale = True
-            else:
-                is_stale, sz, latest = dir_stale_scan(resolved, stale_before)
+                sz, latest = dir_stats(scan_path)
+                age_days = (now - latest) / 86400.0 if latest else float("inf")
+                print(f"  [STALE ] {branch:<22} {fmt_bytes(sz):>8}  age={age_days:.1f}d  {loc_str}")
+                if resolved is not None:
+                    queued_resolved.add(resolved)
+                    raw_candidates.append((t_dir, resolved, is_sym, branch, sz, age_days))
+                continue
+
+            if include_merged and _is_worktree_merged(cwd, wt, main_ref):
+                dirty = _is_worktree_dirty(wt_path)
+                if dirty is True:
+                    print(
+                        f"  [DIRTY ] {branch:<22} {'skip':>8}  {loc_str} "
+                        "(merged, uncommitted changes — skipped)"
+                    )
+                    if resolved is not None:
+                        protected_resolved.add(resolved)
+                    continue
+                if dirty is False:
+                    sz, latest = dir_stats(scan_path)
+                    age_days = (now - latest) / 86400.0 if latest else float("inf")
+                    print(f"  [MERGED] {branch:<22} {fmt_bytes(sz):>8}  age={age_days:.1f}d  {loc_str}")
+                    if resolved is not None:
+                        queued_resolved.add(resolved)
+                        raw_candidates.append((t_dir, resolved, is_sym, branch, sz, age_days))
+                    continue
+
+            is_stale, sz, latest = dir_stale_scan(scan_path, stale_before)
             age_days = (now - latest) / 86400.0 if latest else float("inf")
             status = "STALE" if is_stale else "ACTIVE"
             size_text = fmt_bytes(sz) if is_stale else "skipped"
-            print(f"  [{status:<6}] {branch:<22} {size_text:>8}  age={age_days:.1f}d  {t_dir} -> {resolved}")
-            if is_stale:
+            print(f"  [{status:<6}] {branch:<22} {size_text:>8}  age={age_days:.1f}d  {loc_str}")
+            if is_stale and resolved is not None:
                 queued_resolved.add(resolved)
-                raw_candidates.append((t_dir, resolved, True, branch, sz, age_days))
-            else:
+                raw_candidates.append((t_dir, resolved, is_sym, branch, sz, age_days))
+            elif not is_stale and resolved is not None:
                 protected_resolved.add(resolved)
-            continue
 
-        if is_main or is_prunable:
-            sz, latest = dir_stats(t_dir)
-            is_stale = is_prunable and not is_main
-        else:
-            is_stale, sz, latest = dir_stale_scan(t_dir, stale_before)
-        age_days = (now - latest) / 86400.0 if latest else float("inf")
-        status = "STALE" if is_stale else ("MAIN" if is_main else "ACTIVE")
-        size_text = fmt_bytes(sz) if (is_main or is_stale) else "skipped"
-        print(f"  [{status:<6}] {branch:<22} {size_text:>8}  age={age_days:.1f}d  {t_dir}")
-        if is_stale and resolved is not None and resolved not in protected_resolved and resolved not in queued_resolved:
-            queued_resolved.add(resolved)
-            raw_candidates.append((t_dir, resolved, False, branch, sz, age_days))
-        elif not is_stale and resolved is not None:
-            protected_resolved.add(resolved)
+        candidates = [c for c in raw_candidates if c[1] not in protected_resolved]
 
-    candidates = [c for c in raw_candidates if c[1] not in protected_resolved]
-    reclaimable = sum(c[4] for c in candidates)
+    if not worktrees:
+        candidates = []
 
-    if not candidates:
-        print("[cargoy gc] Nothing stale to clean.")
-        _prune_hint(len(prunable))
+    hash_candidates: list[tuple[str, str, Path, int, float]] = []
+    if sweep_hashes:
+        main_target = cargo_root / "target"
+        main_target_info = _inspect_target_path(main_target)
+        scan_target: Path | None = None
+        if main_target_info["present"] and not main_target_info["broken"]:
+            if not main_target_info["is_symlink"]:
+                scan_target = main_target
+            elif (
+                allowed_roots
+                and main_target_info["resolved"] is not None
+                and main_target_info["resolved"].is_dir()
+                and _is_under_allowed_roots(main_target_info["resolved"], allowed_roots)
+            ):
+                scan_target = main_target_info["resolved"]
+            else:
+                print(
+                    f"[cargoy gc] Build-hash sweep skipped {main_target} -> {main_target_info['resolved']} "
+                    "(symlinked target; pass --follow-symlinks-under <root> to include)"
+                )
+        if scan_target is not None:
+            hash_candidates = _scan_stale_build_hashes(scan_target, stale_before)
+            if hash_candidates:
+                by_crate: dict[tuple[str, str], list[int]] = {}
+                for prof, crate, _, sz, _ in hash_candidates:
+                    by_crate.setdefault((prof, crate), []).append(sz)
+                total_h_sz = sum(h[3] for h in hash_candidates)
+                print(
+                    f"[cargoy gc] Build-hash sweep in {scan_target}: {len(hash_candidates)} stale hash dir(s), "
+                    f"{fmt_bytes(total_h_sz)} across {len(by_crate)} crate(s) (newest hash per crate kept):"
+                )
+                ranked = sorted(by_crate.items(), key=lambda kv: -sum(kv[1]))
+                for (prof, crate), sizes in ranked[:10]:
+                    print(f"  [HASH  ] {prof}/build/{crate:<22} {fmt_bytes(sum(sizes)):>8}  ({len(sizes)} stale hash(es))")
+                if len(ranked) > 10:
+                    print(f"  ... (+{len(ranked) - 10} more crate(s))")
+            else:
+                print(f"[cargoy gc] Build-hash sweep: no stale per-crate build hashes older than {args.stale_days}d.")
+
+    reclaimable = sum(c[4] for c in candidates) + sum(h[3] for h in hash_candidates)
+
+    if not candidates and not hash_candidates:
+        if worktrees:
+            print("[cargoy gc] Nothing stale to clean.")
+            if not include_merged and has_secondary_targets:
+                print("[cargoy gc] Tip: pass `--merged` to also reclaim clean worktrees whose branch is already merged.")
+            _prune_hint(len(prunable))
         return 0
 
     if not args.apply:
-        print(f"\n[cargoy gc] Dry-run: would reclaim {fmt_bytes(reclaimable)} across {len(candidates)} worktree(s). Pass `--apply` to delete.")
+        parts: list[str] = []
+        if candidates:
+            parts.append(f"{len(candidates)} worktree(s)")
+        if hash_candidates:
+            parts.append(f"{len(hash_candidates)} build-hash dir(s)")
+        print(f"\n[cargoy gc] Dry-run: would reclaim {fmt_bytes(reclaimable)} across {' and '.join(parts)}. Pass `--apply` to delete.")
         _prune_hint(len(prunable))
         return 0
 
     reclaimed = 0
     failed = 0
+
+    def _delete_tree(path: Path, label: str) -> bool:
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            print(f"  FAILED  {label}: {exc}")
+            return False
+        if path.exists():
+            print(f"  FAILED  {label}: still exists after removal")
+            return False
+        return True
+
     for link_or_dir, delete_path, is_symlink, branch, sz, _ in candidates:
         if is_symlink:
             if delete_path.is_symlink() or not _is_under_allowed_roots(delete_path, allowed_roots):
                 print(f"  skipped {link_or_dir} -> {delete_path} ({branch}): outside allowlist or became a symlink")
                 failed += 1
                 continue
-            try:
-                shutil.rmtree(delete_path)
-            except OSError as exc:
-                print(f"  FAILED  {delete_path} ({branch}): {exc}")
-                failed += 1
-                continue
-            if delete_path.exists():
-                print(f"  FAILED  {delete_path} ({branch}): still exists after removal")
+            if not _delete_tree(delete_path, f"{delete_path} ({branch})"):
                 failed += 1
                 continue
             if link_or_dir.is_symlink():
@@ -2078,18 +2663,26 @@ def cmd_gc(args: argparse.Namespace) -> int:
             print(f"  skipped {link_or_dir} ({branch}): became a symlink")
             failed += 1
             continue
-        try:
-            shutil.rmtree(link_or_dir)
-        except OSError as exc:
-            print(f"  FAILED  {link_or_dir} ({branch}): {exc}")
-            failed += 1
-            continue
-        if link_or_dir.exists():
-            print(f"  FAILED  {link_or_dir} ({branch}): still exists after removal")
+        if not _delete_tree(link_or_dir, f"{link_or_dir} ({branch})"):
             failed += 1
             continue
         reclaimed += sz
         print(f"  removed {link_or_dir} ({branch}, {fmt_bytes(sz)})")
+
+    removed_hashes = 0
+    for _, _, h_path, sz, _ in hash_candidates:
+        if h_path.is_symlink():
+            print(f"  skipped {h_path}: became a symlink")
+            failed += 1
+            continue
+        if not _delete_tree(h_path, str(h_path)):
+            failed += 1
+            continue
+        reclaimed += sz
+        removed_hashes += 1
+    if removed_hashes:
+        print(f"  removed {removed_hashes} stale build-hash dir(s)")
+
     if getattr(args, "prune", False):
         rc, out, err = run_cmd_capture(["git", "worktree", "prune"], cwd=cwd)
         if rc == 0:
@@ -2162,6 +2755,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target instruction file (repeatable; relative to --dir or absolute).",
     )
     p_setup.add_argument("--dry-run", action="store_true", help="Show what would change without writing files.")
+    p_setup.add_argument(
+        "--check",
+        action="store_true",
+        help="Check whether agent guide files have an up-to-date cargoy block without modifying files (exits 1 if missing/outdated).",
+    )
     p_setup.set_defaults(func=cmd_setup)
 
     # check / clippy / test / nextest
@@ -2172,6 +2770,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("nextest", "Run `cargo nextest run` with AI-compressed diagnostics + concise summary (extra args forwarded to nextest)."),
     ):
         pw = sub.add_parser(name, help=desc, allow_abbrev=False)
+        pw.add_argument(
+            "--dir",
+            default=".",
+            help="Project directory (default: .); discovers subdirectory Cargo workspaces automatically.",
+        )
         pw.add_argument("--format", choices=["ai", "json"], default="ai", help="Output format (default: ai).")
         pw.add_argument("--max-errors", type=int, default=10, help="Max root errors to emit (default: 10).")
         pw.add_argument("--include-warnings", action="store_true", help="Show warnings even when errors exist.")
@@ -2195,6 +2798,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("--dir", default=".", help="Repository directory (default: .)")
     p_gc.add_argument("--stale-days", type=float, default=3.0, help="Stale age threshold in days (default: 3).")
     p_gc.add_argument("--apply", action="store_true", help="Actually delete stale worktree target/ dirs.")
+    p_gc.add_argument(
+        "--merged",
+        action="store_true",
+        help="Also reclaim clean secondary worktree targets whose branch/HEAD is already merged into the main worktree.",
+    )
+    p_gc.add_argument(
+        "--sizes",
+        action="store_true",
+        help="Compute recursive target/ size for the main worktree too (skipped by default for speed).",
+    )
+    p_gc.add_argument(
+        "--sweep-build-hashes",
+        action="store_true",
+        help="Scan Cargo 1.100 per-crate build hash dirs under target/<profile>/build/<crate>/<hash> and prune stale older hashes (keeping newest per crate).",
+    )
     p_gc.add_argument(
         "--follow-symlinks-under",
         action="append",

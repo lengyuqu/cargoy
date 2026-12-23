@@ -2,25 +2,35 @@
 
 [English](README.md) | 简体中文
 
-**面向 AI 编程循环的 Rust 构建工作流 CLI** —— token 高效的诊断压缩、分场景 Cargo 预设、有效配置审计，以及 worktree `target/` 磁盘清理。
+**`cargoy`（"cargo why?"）—— 补齐 Cargo 在 AI 编程循环与多 worktree 协作下的能力缺口。**
 
-> 状态：**早期 MVP（0.4.0）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）分发已在计划中。
+Cargo 本身非常擅长构建 Rust，而 `cargoy` 专注补上它缺失的那一层：**可解释性**、**安全默认配置** 与 **worktree 磁盘治理**——不替代 Cargo、不重写 `rustc`、也不常驻构建守护进程。
 
-## 为什么需要它
+> 状态：**早期 MVP（0.5.0）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）单二进制分发已在计划中。
 
-AI Agent 驱动、或在多个 `git worktree` 之间并行开发时，Rust 的「编辑 → `cargo check` → 看报错 → 修复」循环会遇到三个实际问题：
+## 为什么需要它（`cargo why?`）
 
-1. **诊断噪音大。** `cargo check --message-format=json` 非常啰嗦；几个级联错误就能吐出几千行、浪费上下文 token。`cargoy check` 对输出流做压缩：精确重复的诊断直接丢弃，只有完全相同的重复级联才折叠，保留根因位置、片段与修复建议，错误未清零前隐藏 warning。
-2. **配置冲突不易发现。** `sccache` 拒绝增量编译（`CARGO_INCREMENTAL=1` → exit 101，且不产生任何 compiler-message JSON）；链接器因平台而异（`mold` 仅限 Linux）；Cranelift 需要 nightly；多个 worktree 共享 `CARGO_TARGET_DIR` 会触发 Cargo 文件锁竞争。`cargoy doctor` 按 Cargo 的实际合并顺序（项目 → 祖先目录 → `$CARGO_HOME/config.toml` → 环境变量）解析**生效后**的配置，并给出冲突与修复指引。
-3. **worktree 磁盘膨胀。** 每个 worktree 都可能带着数 GB 的 `target/`。`cargoy gc` 找出陈旧的次级 worktree target，跳过符号链接目录，回收空间。
+1. **为什么报错刷了上千行，却看不到根因？**
+   `cargo check --message-format=json` 极易被级联噪音和模板信息淹没上下文。
+   → **`cargoy check` / `clippy` / `test` / `nextest`**：丢弃精确重复项，优先输出根因错误（`E0432`/`E0433`/`E0412`…）并附带 span label、对齐 `^^^` 光标与修复建议，保守折叠同文件下游症状，错误清零前隐藏 warning；自动发现子目录 workspace（如 `src-tauri/Cargo.toml`，或用 `--dir` 指定）；支持 `--timeout` 流式保底刷新；`nextest` 默认注入 `--status-level=fail` 并结构化提炼失败摘要。
 
-它**不重写** `rustc`、不添加语言特性、不运行构建服务器、也不替代 `sccache`/链接器/Cargo 缓存；只把现有工具按对 Agent 更友好的默认值组合起来。
+2. **为什么 `sccache` 直接 exit 101 / 缓存总不命中 / 构建越来越慢？**
+   `sccache` 拒绝 `CARGO_INCREMENTAL=1`（exit 101 且没有任何编译器诊断），各平台链接器不同（`mold` 仅限 Linux），版本管理器 shim 每次多花启动开销，未调优的 `[profile.dev]` 会让 `target/` 急剧膨胀。
+   → **`cargoy doctor`**：按 Cargo 实际合并顺序（项目 → 祖先目录 → `$CARGO_HOME/config.toml` → 环境变量）审计**生效后**的配置，探活 `sccache` 统计、`SCCACHE_ENDPOINT` TCP 连通性与 L0 本地缓存占用率（`>= 90%` 预警），识别 `mise`/`asdf`/`rtx`/`vfox` shim、开启 `sccache` 时残留的 `target/debug/incremental/`、缺失的 `[profile.dev]` 优化，以及过期的 `cargoy setup` 受管块。
+
+3. **为什么几个 worktree 下来硬盘瞬间少了几百 GB？**
+   并发 AI Agent 会在每个 worktree 留下数 GB 的 `target/`，Cargo 1.100 还会按 crate 累积 `build/<crate>/<hash>`，而硬链接会让常规统计虚高。
+   → **`cargoy gc`**：按 inode 对硬链接去重，默认跳过耗时巨大的 `MAIN` 全盘扫描（传 `--sizes` 统计），支持清理超过阈值的次级 worktree（`--stale-days`）或已合并且干净的 worktree（`--merged`，有未提交改动的标为 `[DIRTY ]` 并跳过），支持清理 Cargo 1.100 遗留的 per-crate 构建哈希（`--sweep-build-hashes`，每个 crate 始终保留最新一份），安全跳过断链（`[BROKEN]`），并通过 `--follow-symlinks-under` 白名单支持外置 `target/` 软链。
+
+4. **为什么单仓、多 worktree 与不同系统的 Cargo 配置总是打架？**
+   多 Agent 共用同一个 `CARGO_TARGET_DIR` 会触发 Cargo 文件锁竞争，而全局 `sccache` 又会让本地增量编辑直接报错。
+   → **`cargoy init` 与 `cargoy setup`**：生成平台自适应的场景预设（`local-fast` 显式中和继承的全局 wrapper；`multi-worktree` 组合 `sccache` + `CARGO_INCREMENTAL=0`），不覆盖现有非 cargoy 配置（`--force` 先做无损备份），并幂等维护 Agent 指引规则块（支持 `cargoy setup --check` 只读校验）。
 
 ## 环境要求
 
 - Python **3.11+**（使用标准库 `tomllib`，无第三方依赖）
 - `PATH` 中有 `cargo` / `rustc`
-- 可选：`git`（worktree 检测与 `gc`）、`sccache`（`multi-worktree` 预设）、`cargo-nextest`（`cargoy nextest`）
+- 可选：`git`（worktree 检测、`--merged` 与 `gc`）、`sccache`（`multi-worktree` 预设）、`cargo-nextest`（`cargoy nextest`）
 
 已在 macOS（arm64）+ Rust 1.100.1 上验证；CI 在 Ubuntu、macOS、Windows 上运行单测与 CLI 端到端测试。Windows 链接器预设生成尚未在真实 MSVC 工具链上验证。
 
@@ -54,24 +64,25 @@ python3 cargoy.py --version
 cd <你的 Rust 仓库>
 cargoy doctor                              # 只读审计；存在冲突时退出码 1
 cargoy init --profile local-fast --write   # 写入 .cargo/config.toml（非 cargoy 生成的配置需 --force）
-cargoy setup                               # 可选：把受管规则块写入 AGENTS.md/CLAUDE.md
-cargoy check                               # 压缩后的根因诊断
+cargoy setup                               # 可选：写入/更新 AGENTS.md / CLAUDE.md 中的受管规则块
+cargoy check                               # 压缩后的根因诊断（自动发现子目录 workspace）
+cargoy gc --merged                         # 预演清理过期及已合并且干净的 worktree target/
 ```
 
 ## 命令
 
 | 命令 | 用途 |
 |---|---|
-| `cargoy check [--format ai\|json] [--max-errors N] [--include-warnings] [--timeout S]` | 带压缩诊断的 `cargo check`（流式读取 stdout，超时或 `SIGINT`/`SIGTERM` 时保留已采集的诊断） |
-| `cargoy clippy ...` | 带压缩诊断的 `cargo clippy` |
+| `cargoy check [--dir PATH] [--format ai\|json] [--max-errors N] [--include-warnings] [--timeout S]` | 带压缩诊断的 `cargo check`（自动发现子目录 workspace 如 `src-tauri/Cargo.toml`；流式读取 stdout，超时或 `SIGINT`/`SIGTERM` 时保留已采集的诊断） |
+| `cargoy clippy ...` | 带压缩诊断的 `cargo clippy`（支持 `--dir` 与子目录 workspace 自动发现） |
 | `cargoy test ...` | 运行 `cargo test`，末尾追加精简的 libtest 摘要（失败项 + `test result:` 行） |
 | `cargoy test --no-run` | 仅编译测试 |
-| `cargoy nextest ...` | 运行 `cargo nextest run`，复用压缩诊断并输出精简摘要（需安装 `cargo-nextest`） |
-| `cargoy doctor [--sizes]` | 自动发现子目录 workspace（如 `src-tauri/Cargo.toml`），审计生效配置、wrapper/incremental 冲突、断链 `target/` 软链、`sccache` 多级缓存健康/命中率、链接器/平台不匹配、工具链问题与 worktree（默认快速跳过递归体积扫描，传 `--sizes` 统计） |
+| `cargoy nextest ...` | 运行 `cargo nextest run`，默认注入 `--status-level=fail` 并结构化提取失败/慢测试/超时详情（超时或中断也保留摘要，需安装 `cargo-nextest`） |
+| `cargoy doctor [--sizes]` | 自动发现子目录 workspace（如 `src-tauri/Cargo.toml`），审计生效配置、wrapper/incremental 冲突、断链 `target/` 软链、`sccache` 多级缓存健康/L0 占用率与 `SCCACHE_ENDPOINT` TCP 连通性、版本管理器 shim 开销、残留 `target/debug/incremental/` 与 `[profile.dev]` 优化、`cargoy setup` 受管块版本漂移、链接器/平台不匹配、工具链问题与 worktree（传 `--sizes` 统计递归体积与 sccache 本地磁盘占用） |
 | `cargoy init --profile local-fast --write` | 增量 ON、`[build] rustc-wrapper = ""`（中和继承来的全局 sccache）、平台自适应链接器、`debug = "line-tables-only"` |
 | `cargoy init --profile multi-worktree --write` | `rustc-wrapper = "sccache"`（从 PATH 解析）、`CARGO_INCREMENTAL = "0"`、按 worktree 隔离 `target/` |
-| `cargoy setup [--dry-run] [--file PATH]` | 在已有的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.github/copilot-instructions.md` 中创建/追加/更新受管的 `<!-- cargoy:managed:start/end -->` 规则块（都不存在时创建 `AGENTS.md`）；块外用户文本保持不变 |
-| `cargoy gc [--apply] [--stale-days N] [--follow-symlinks-under PATH] [--prune]` | 预演/删除根或子目录 workspace 下陈旧的次级 worktree `target/`（以树内最新文件时间判断陈旧；活跃树遇到新文件即短路并把体积显示为 `skipped`；断链标记为 `[BROKEN]` 且永不删除；符号链接 target 默认跳过，传 `--follow-symlinks-under` 可按白名单纳入并保护共享目标；`--apply --prune` 同时执行 `git worktree prune`） |
+| `cargoy setup [--check] [--dry-run] [--file PATH]` | 检查/创建/追加/更新已有的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.github/copilot-instructions.md` 中的受管 `<!-- cargoy:managed:start/end -->` 规则块（都不存在时创建 `AGENTS.md`）；块外用户文本保持不变 |
+| `cargoy gc [--apply] [--merged] [--sweep-build-hashes] [--sizes] [--stale-days N] [--follow-symlinks-under PATH] [--prune]` | 预演/删除根或子目录 workspace 下陈旧或已合并且干净（`--merged`）的次级 worktree `target/`，以及 Cargo 1.100 遗留的 per-crate `build/<crate>/<hash>` 缓存目录（`--sweep-build-hashes`，每个 crate 始终保留最新 hash）；按 inode 对硬链接去重；默认跳过 `MAIN` 递归扫描（传 `--sizes` 统计）；活跃树遇到新文件即短路；断链标记为 `[BROKEN]` 且永不删除；符号链接 target 默认跳过，传 `--follow-symlinks-under` 可按白名单纳入；`--apply --prune` 同时执行 `git worktree prune` |
 
 `init --write` 遇到非 cargoy 生成的 `.cargo/config.toml` 会拒绝覆盖，需显式加 `--force`。备份不会覆盖旧备份：第一份叫 `config.toml.bak`，之后使用带时间戳的文件名。
 
@@ -106,16 +117,17 @@ cargoy check                               # 压缩后的根因诊断
 | 3 处不同 `E0308` | 5971 B | 5924 B | 425 B | -92.8% | 703 B |
 | 干净 crate | 895 B | 0 B | 23 B | n/a | 200 B |
 
-同一基准下，作者机器上热缓存单次调用的额外开销约 **+75 ms**（主要来自 Python 解释器启动），这也是编译型分发仍在路线图上的主要原因。真实仓库基准测试框架（单仓 + 多 worktree）仍在计划中。
+同一基准下，作者机器上热缓存单次调用的额外开销约 **+75 ms**（主要来自 Python 解释器启动），这也是编译型 Rust 二进制分发仍在路线图上的主要原因。
 
 ## 已知局限
 
-- MVP 为 Python 参考实现，要求 Python 3.11+；`bench/` 中热缓存额外开销约 75 ms/次（主要是解释器启动）。
+- MVP 为 Python 参考实现，要求 Python 3.11+；`bench/` 中热缓存额外开销约 75 ms/次（主要是解释器启动），编译型 Rust 二进制已在计划中。
+- `--sweep-build-hashes` 针对 Cargo 1.100+ 的 per-crate `target/<profile>/build/<crate>/<16hex>` 布局；旧版 Cargo（`<1.100`）的 `deps/`/`.fingerprint/` 以及交叉编译 `target/<triple>/<profile>` 暂未纳入清扫。
+- 子目录 workspace 自动发现仅向下探测 `--dir` 下一级目录（以及当前 git worktree 内向上父目录）；更深层的 monorepo 需显式传 `--dir` 或 `--manifest-path`。
 - 压缩与级联折叠采用启发式规则并刻意保守；更重视完整性而非简洁时可加 `--no-cascade-fold`。
 - `doctor` 使用 `tomllib` 解析 Cargo 配置链；Python < 3.11 时配置审计会静默降级。
-- 暂无 MCP 服务与 watch 模式。
 - CI 在 Ubuntu/macOS/Windows 上跑 CLI 端到端测试；Windows 链接器预设生成尚未在真实 MSVC 工具链上验证。
-- 构建脚本或 wrapper 失败且没有 `compiler-message` JSON 时，诊断通过 `[cargo stderr]` 呈现而非压缩；已有编译诊断时也会提取 cargo 层面的 `error:` 行作为补充根因。
+- 构建脚本、链接器或 wrapper 失败且没有 `compiler-message` JSON 时，诊断通过 `[cargo stderr]` 呈现而非压缩；已有编译诊断时也会提取 cargo 层面的 `error:` 行作为补充根因。
 
 ## Agent 技能
 
