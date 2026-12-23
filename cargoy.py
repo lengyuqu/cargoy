@@ -35,7 +35,7 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 
-VERSION = "0.1.3"
+VERSION = "0.2.0"
 SCHEMA_CHECK = "cargoy.check/1"
 
 # Error codes that frequently cause downstream cascading noise in the same file
@@ -52,6 +52,14 @@ ROOT_CAUSE_PRIORITY = {
     "E0277": 4,  # trait bound not satisfied
 }
 
+# Codes treated as possible downstream symptoms of a root-cause error in the same file.
+DOWNSTREAM_CODES = {"E0599", "E0308", "E0061", "E0277", "E0609", "E0562"}
+
+MAX_MESSAGE_CHARS = 300
+MAX_SNIPPET_CHARS = 120
+MAX_FIX_CHARS = 160
+MAX_HELP_CHARS = 200
+
 
 @dataclass
 class CompactDiagnostic:
@@ -62,10 +70,14 @@ class CompactDiagnostic:
     line: int
     col: int
     snippet: str = ""
+    caret: str = ""
+    context: list[str] = field(default_factory=list)
+    related: list[str] = field(default_factory=list)
     fix: str = ""
     help_text: str = ""
     folded_count: int = 0
     extra_lines: list[int] = field(default_factory=list)
+    downstream: list[tuple[str, int]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -76,6 +88,12 @@ class CompactDiagnostic:
         }
         if self.snippet:
             d["code_line"] = self.snippet
+        if self.caret:
+            d["caret"] = self.caret
+        if self.context:
+            d["context"] = self.context
+        if self.related:
+            d["related"] = self.related
         if self.fix:
             d["fix"] = self.fix
         elif self.help_text:
@@ -84,6 +102,8 @@ class CompactDiagnostic:
             d["folded"] = self.folded_count
             if self.extra_lines:
                 d["also_lines"] = self.extra_lines[:5]
+        if self.downstream:
+            d["downstream"] = [{"code": c, "line": l} for c, l in self.downstream[:10]]
         return d
 
 
@@ -755,12 +775,49 @@ def _extract_primary_span(msg: dict[str, Any]) -> dict[str, Any] | None:
     return spans[0] if spans else None
 
 
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 3)].rstrip() + "..."
+
+
 def _compose_message(text: str, span: dict[str, Any] | None) -> str:
-    """Attach the primary span label (e.g. `expected String, found i32`) to the headline."""
+    """Attach the primary span label (e.g. `expected String, found i32`) and cap the length."""
     label = ((span or {}).get("label") or "").strip()
+    composed = text
     if label and label.lower() not in text.lower():
-        return f"{text}: {label}" if text else label
-    return text
+        composed = f"{text}: {label}" if text else label
+    return _truncate(composed, MAX_MESSAGE_CHARS)
+
+
+def _extract_related(msg: dict[str, Any]) -> list[str]:
+    """Collect short labels from non-primary spans (e.g. `expected due to this`)."""
+    related: list[str] = []
+    seen: set[str] = set()
+
+    def push(span: dict[str, Any], is_primary: bool) -> None:
+        if is_primary:
+            return
+        label = (span.get("label") or "").strip()
+        if not label:
+            return
+        line = int(span.get("line_start") or 0)
+        entry = f"L{line}: {label}" if line else label
+        entry = _truncate(entry, 90)
+        if entry not in seen:
+            seen.add(entry)
+            related.append(entry)
+
+    for sp in msg.get("spans") or []:
+        if isinstance(sp, dict):
+            push(sp, bool(sp.get("is_primary")))
+    for child in msg.get("children") or []:
+        if not isinstance(child, dict):
+            continue
+        for sp in child.get("spans") or []:
+            if isinstance(sp, dict):
+                push(sp, False)
+    return related[:2]
 
 
 def _extract_fix_and_help(msg: dict[str, Any]) -> tuple[str, str]:
@@ -781,35 +838,53 @@ def _extract_fix_and_help(msg: dict[str, Any]) -> tuple[str, str]:
         if not help_text and c_level in ("help", "note") and c_msg:
             if not c_msg.startswith("for more information about this error"):
                 help_text = c_msg
-    if len(fix) > 160:
-        fix = fix[:157] + "..."
-    return fix, help_text
+    return _truncate(fix, MAX_FIX_CHARS), _truncate(help_text, MAX_HELP_CHARS)
 
 
-def _extract_snippet(span: dict[str, Any] | None) -> str:
+def _extract_span_context(span: dict[str, Any] | None) -> tuple[str, str, list[str]]:
+    """Return (code_line, caret_line, extra_lines) for a rustc span's snippet text."""
     if not span:
-        return ""
+        return "", "", []
     texts = span.get("text") or []
     if not texts:
-        return ""
-    raw = (texts[0].get("text") or "").strip()
-    if len(raw) > 120:
-        return raw[:117] + "..."
-    return raw
+        return "", "", []
+    first = texts[0] if isinstance(texts[0], dict) else {}
+    raw = (first.get("text") or "").rstrip()
+    stripped = raw.lstrip()
+    indent = len(raw) - len(stripped)
+    code_line = _truncate(stripped, MAX_SNIPPET_CHARS)
+    try:
+        hs = int(first.get("highlight_start") or 1)
+        he = int(first.get("highlight_end") or hs)
+    except (TypeError, ValueError):
+        hs, he = 1, 1
+    rel = max(0, min(hs - 1 - indent, len(code_line)))
+    width = max(1, min(he - hs, max(1, len(code_line) - rel)))
+    caret = " " * rel + "^" * width
+    extra: list[str] = []
+    for entry in texts[1:3]:
+        if not isinstance(entry, dict):
+            continue
+        line = (entry.get("text") or "").strip()
+        if line:
+            extra.append(_truncate(line, MAX_SNIPPET_CHARS))
+    return code_line, caret, extra
 
 
 def compress_cargo_json_stream(
     lines: list[str],
     max_errors: int = 10,
     include_warnings: bool = False,
+    fold_cascades: bool = True,
 ) -> dict[str, Any]:
     raw_bytes = sum(len(l.encode("utf-8")) for l in lines)
+    raw_diagnostic_bytes = 0
     raw_errors = 0
     raw_warnings = 0
     dupes_dropped = 0
     folded_cascades = 0
 
-    seen_keys: set[tuple[str, str, str, int, str]] = set()
+    seen_keys: set[tuple[str, str, str, int, int, str]] = set()
     errors: list[CompactDiagnostic] = []
     warnings: list[CompactDiagnostic] = []
 
@@ -824,6 +899,7 @@ def compress_cargo_json_stream(
 
         if obj.get("reason") != "compiler-message":
             continue
+        raw_diagnostic_bytes += len(line.encode("utf-8"))
         msg = obj.get("message")
         if not isinstance(msg, dict):
             continue
@@ -855,13 +931,14 @@ def compress_cargo_json_stream(
         else:
             raw_warnings += 1
 
-        dedup_key = (level, code, file_name, line_no, message)
+        dedup_key = (level, code, file_name, line_no, col_no, message)
         if dedup_key in seen_keys:
             dupes_dropped += 1
             continue
         seen_keys.add(dedup_key)
 
-        snippet = _extract_snippet(span)
+        snippet, caret, context = _extract_span_context(span)
+        related = _extract_related(msg)
         fix, help_text = _extract_fix_and_help(msg)
 
         diag = CompactDiagnostic(
@@ -872,6 +949,9 @@ def compress_cargo_json_stream(
             line=line_no,
             col=col_no,
             snippet=snippet,
+            caret=caret,
+            context=context,
+            related=related,
             fix=fix,
             help_text=help_text,
         )
@@ -880,21 +960,55 @@ def compress_cargo_json_stream(
         else:
             warnings.append(diag)
 
-    # Fold only true duplicate cascades: same file + same code + same full message
+    # Fold true duplicate cascades: same file + same code + same full message
     # (including span label, so distinct `expected X, found Y` errors stay separate).
     grouped_errors: dict[tuple[str, str, str], CompactDiagnostic] = {}
     folded_list: list[CompactDiagnostic] = []
     for err in errors:
         gkey = (err.file, err.code, err.message)
-        if gkey in grouped_errors and err.file:
+        if gkey in grouped_errors and err.file and err.line != grouped_errors[gkey].line:
             root = grouped_errors[gkey]
             root.folded_count += 1
             if err.line and err.line not in root.extra_lines:
                 root.extra_lines.append(err.line)
             folded_cascades += 1
         else:
-            grouped_errors[gkey] = err
+            if gkey not in grouped_errors:
+                grouped_errors[gkey] = err
             folded_list.append(err)
+
+    # Fold downstream symptoms (different message/code) into a preceding root cause in the
+    # same file: root priority <= 2, symptom code in DOWNSTREAM_CODES, root.line <= err.line.
+    # Disable with `fold_cascades=False` (`--no-cascade-fold`) when exact listing is needed.
+    if fold_cascades and folded_list:
+        roots_by_file: dict[str, list[CompactDiagnostic]] = {}
+        for d in folded_list:
+            if d.file and ROOT_CAUSE_PRIORITY.get(d.code, 99) <= 2:
+                roots_by_file.setdefault(d.file, []).append(d)
+        remaining: list[CompactDiagnostic] = []
+        for err in folded_list:
+            pr = ROOT_CAUSE_PRIORITY.get(err.code, 99)
+            root: CompactDiagnostic | None = None
+            if err.code in DOWNSTREAM_CODES and err.file and err.line > 0 and pr >= 3:
+                candidates = [
+                    r
+                    for r in roots_by_file.get(err.file, [])
+                    if r is not err
+                    and r.line > 0
+                    and r.line <= err.line
+                    and ROOT_CAUSE_PRIORITY.get(r.code, 99) < pr
+                ]
+                if candidates:
+                    root = max(
+                        candidates,
+                        key=lambda r: (r.line, -ROOT_CAUSE_PRIORITY.get(r.code, 99)),
+                    )
+            if root is not None:
+                root.downstream.append((err.code, err.line))
+                folded_cascades += 1
+            else:
+                remaining.append(err)
+        folded_list = remaining
 
     # Prioritize root-cause error codes (unresolved imports/types before downstream type mismatches)
     folded_list.sort(key=lambda d: (ROOT_CAUSE_PRIORITY.get(d.code, 5), d.file, d.line))
@@ -914,6 +1028,7 @@ def compress_cargo_json_stream(
     return {
         "ok": len(kept_errors) == 0,
         "raw_bytes": raw_bytes,
+        "raw_diagnostic_bytes": raw_diagnostic_bytes,
         "raw_errors": raw_errors,
         "raw_warnings": raw_warnings,
         "dupes_dropped": dupes_dropped,
@@ -950,14 +1065,25 @@ def render_ai_output(
     for idx, d in enumerate(items, 1):
         loc = f"{d.file}:{d.line}:{d.col}" if d.file else "<unknown>"
         prefix = "" if d.level == "error" else "[W] "
-        fold_suffix = ""
+        suffix_parts: list[str] = []
         if d.folded_count > 0:
             also = ",".join(str(x) for x in d.extra_lines[:4])
             more = f" @L{also}" if also else ""
-            fold_suffix = f" (+{d.folded_count} similar{more})"
+            suffix_parts.append(f"+{d.folded_count} similar{more}")
+        if d.downstream:
+            shown = ", ".join(f"{c}@L{ln}" for c, ln in d.downstream[:5])
+            extra = f" +{len(d.downstream) - 5} more" if len(d.downstream) > 5 else ""
+            suffix_parts.append(f"+{len(d.downstream)} downstream: {shown}{extra}")
+        fold_suffix = f" ({'; '.join(suffix_parts)})" if suffix_parts else ""
         body_lines.append(f"{idx}. {prefix}{d.code} {loc} | {d.message}{fold_suffix}")
         if d.snippet:
             body_lines.append(f"   code: {d.snippet}")
+            if d.caret:
+                body_lines.append(f"         {d.caret}")
+            for extra_line in d.context:
+                body_lines.append(f"         {extra_line}")
+        if d.related:
+            body_lines.append(f"   note: {'; '.join(d.related)}")
         if d.fix:
             body_lines.append(f"   fix : {d.fix}")
         elif d.help_text:
@@ -995,13 +1121,14 @@ def render_ai_output(
         label = f"[{subcmd or 'test'} output]"
         sections.append(label + "\n" + "\n".join(test_lines))
 
-    if show_stats and res["raw_bytes"] > 0:
+    raw_stat_bytes = res.get("raw_diagnostic_bytes") or res["raw_bytes"]
+    if show_stats and raw_stat_bytes > 0:
         rendered_body = "\n".join(sections)
         out_bytes = len(rendered_body.encode("utf-8"))
-        saved_pct = max(0.0, (1.0 - out_bytes / res["raw_bytes"]) * 100.0)
-        est_raw_tok = max(1, res["raw_bytes"] // 4)
+        saved_pct = max(0.0, (1.0 - out_bytes / raw_stat_bytes) * 100.0)
+        est_raw_tok = max(1, raw_stat_bytes // 4)
         est_out_tok = max(1, out_bytes // 4)
-        sections[0] += f" | {fmt_bytes(res['raw_bytes'])} -> {fmt_bytes(out_bytes)} (-{saved_pct:.1f}%, ~{est_raw_tok}->{est_out_tok} tok)"
+        sections[0] += f" | {fmt_bytes(raw_stat_bytes)} -> {fmt_bytes(out_bytes)} (-{saved_pct:.1f}%, ~{est_raw_tok}->{est_out_tok} tok)"
 
     return "\n".join(sections)
 
@@ -1044,6 +1171,36 @@ def _split_test_args(extras: list[str], had_ddash: bool) -> tuple[list[str], lis
     return cargo_args, harness_args
 
 
+_STDERR_ERROR_IGNORE_PREFIXES = (
+    "error: could not compile",
+    "error: aborting due to",
+    "error: test failed, to rerun",
+    "error: build failed",
+)
+
+
+def _stderr_root_errors(text: str) -> list[str]:
+    """Extract actionable cargo stderr errors (e.g. build-script failures) when compiler diagnostics exist."""
+    lines = [l.rstrip() for l in text.splitlines() if l.strip()]
+    picked: list[str] = []
+    for i, raw in enumerate(lines):
+        s = raw.strip()
+        if not s.startswith("error:") or s.startswith(_STDERR_ERROR_IGNORE_PREFIXES):
+            continue
+        if s not in picked:
+            picked.append(_truncate(s, 240))
+        if "custom build command" in s:
+            tail = lines[i + 1 :]
+            for j, extra in enumerate(tail):
+                if "--- stderr" in extra:
+                    for detail in tail[j + 1 : j + 7]:
+                        d = detail.strip()
+                        if d and d not in picked:
+                            picked.append(_truncate(d, 240))
+                    break
+    return picked[:8]
+
+
 def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
     cargo_rc: int | None = None
     stderr_text = ""
@@ -1082,12 +1239,19 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
         lines,
         max_errors=args.max_errors,
         include_warnings=args.include_warnings,
+        fold_cascades=not getattr(args, "no_cascade_fold", False),
     )
 
-    cargo_failed_without_diag = (cargo_rc not in (None, 0)) and res["ok"] and not test_lines
+    cargo_failed = cargo_rc not in (None, 0)
+    cargo_failed_without_diag = cargo_failed and res["ok"] and not test_lines
     stderr_tail: list[str] = []
-    if cargo_failed_without_diag or (cargo_rc not in (None, 0) and not res["errors"] and not test_lines):
-        stderr_tail = _tail_lines(stderr_text, 15)
+    if cargo_failed and not test_lines:
+        if res["errors"]:
+            # Compiler diagnostics were parsed; only surface cargo-level errors that would
+            # otherwise be hidden (e.g. a failing build script).
+            stderr_tail = _stderr_root_errors(stderr_text)
+        else:
+            stderr_tail = _tail_lines(stderr_text, 15)
 
     ok = res["ok"] and cargo_rc in (None, 0)
 
@@ -1098,6 +1262,7 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
             "cargo_rc": cargo_rc,
             "stats": {
                 "raw_bytes": res["raw_bytes"],
+                "raw_diagnostic_bytes": res["raw_diagnostic_bytes"],
                 "raw_errors": res["raw_errors"],
                 "folded_cascades": res["folded_cascades"],
                 "dupes_dropped": res["dupes_dropped"],
@@ -1250,6 +1415,11 @@ def build_parser() -> argparse.ArgumentParser:
         pw.add_argument("--format", choices=["ai", "json"], default="ai", help="Output format (default: ai).")
         pw.add_argument("--max-errors", type=int, default=10, help="Max root errors to emit (default: 10).")
         pw.add_argument("--include-warnings", action="store_true", help="Show warnings even when errors exist.")
+        pw.add_argument(
+            "--no-cascade-fold",
+            action="store_true",
+            help="Disable folding downstream errors into a preceding root cause in the same file.",
+        )
         pw.add_argument("--no-stats", action="store_true", help="Omit byte/token compression stats.")
         pw.add_argument("--stdin", action="store_true", help="Read `cargo --message-format=json` stream from stdin.")
         pw.set_defaults(func=lambda a, _n=name: cmd_cargo_wrap(_n, a))

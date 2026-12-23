@@ -4,7 +4,7 @@
 
 **面向 AI 编程循环的 Rust 构建工作流 CLI** —— token 高效的诊断压缩、分场景 Cargo 预设、有效配置审计，以及 worktree `target/` 磁盘清理。
 
-> 状态：**早期 MVP（0.1.3）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）分发已在计划中。
+> 状态：**早期 MVP（0.2.0）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）分发已在计划中。
 
 ## 为什么需要它
 
@@ -73,13 +73,17 @@ cargoy check                               # 压缩后的根因诊断
 [cargoy] FAIL: 1 root err
 1. E0308 src/main.rs:4:21 | mismatched types: expected `String`, found `i32`
    code: let v: String = a::x();
+                         ^^^^^^
+   note: L4: expected due to this
    fix : try using a conversion method: .to_string() (MaybeIncorrect)
 ```
 
 - 标题会拼接 primary span 的 label（如 `expected X, found Y`），补齐原始 `mismatched types` 缺失的关键信息。
-- `fix` 保留子提示的上下文说明以及 rustc 的适用性标注。
-- 仅当**同文件 + 同错误码 + 完整消息**都相同时才折叠；不同根因绝不合并。
-- `--format json` 返回稳定结构：`schema`（`"cargoy.check/1"`）、`ok`（cargo 失败即为 false，即使没有解析到编译诊断）、`cargo_rc`、`stats`、`errors`、`warnings`，必要时附带 `stderr_tail` / `test_output`。
+- 每条诊断保留与 primary span 对齐的 `^^^` 位置标记、多行 span 最多 2 行续行，以及最多 2 条非 primary span label（以 `note:` 呈现）。
+- `fix` 保留子提示的上下文说明与 rustc 的适用性标注；超长消息与修复内容会被截断。
+- 完全相同的错误（同文件 + 同错误码 + 同消息）会折叠并给出 `@L` 行号提示。位于同一文件、根因（未解析的导入/类型/名字）之后的下游症状（`E0599`/`E0308`/`E0277`/`E0061`）会折叠为 `+N downstream: CODE@Lline`；需要完整清单时加 `--no-cascade-fold`。不同根因绝不合并。
+- `--format json` 返回稳定结构：`schema`（`"cargoy.check/1"`）、`ok`（cargo 失败即为 false，即使没有解析到编译诊断）、`cargo_rc`、`stats`（含 `raw_bytes`、`raw_diagnostic_bytes` 等）、`errors`、`warnings`，诊断条目可附带 `caret`/`context`/`related`/`downstream`，必要时附带 `stderr_tail` / `test_output`。标题栏压缩统计改用仅诊断字节（`raw_diagnostic_bytes`）。
+- 即使已解析到编译诊断，cargo 层面的 stderr 错误（如 build script 失败）仍以 `[cargo stderr]` 呈现；去重键同时包含行号与列号。
 - 退出码：成功为 `0`；失败时为 cargo 的退出码（通常 `101`）或 `1`。
 
 ### 压缩效果
@@ -96,7 +100,7 @@ cargoy check                               # 压缩后的根因诊断
 ## 已知局限
 
 - MVP 为 Python 参考实现；启动开销为几十毫秒，且要求 Python 3.11+。
-- 压缩采用启发式规则，刻意保持保守。
+- 压缩与级联折叠采用启发式规则并刻意保守；更重视完整性而非简洁时可加 `--no-cascade-fold`。
 - `doctor` 使用 `tomllib` 解析 Cargo 配置链；Python < 3.11 时配置审计会静默降级。
 - 暂无 MCP 服务与 watch 模式。
 - Windows 运行时行为尚未验证。

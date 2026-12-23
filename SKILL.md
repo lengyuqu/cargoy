@@ -4,7 +4,7 @@ description: Run token-efficient Rust check/clippy/test diagnostics and manage w
 compatibility: Requires `cargoy` on PATH (Python 3.11+ for the current script) and cargo/rustc; git for worktree features; sccache for the multi-worktree preset. Harness-agnostic; any shell-capable agent.
 license: MIT OR Apache-2.0
 metadata:
-  version: "0.1.3"
+  version: "0.2.0"
   author: "yuqu"
   last_updated: "2026-12-23"
   agent_created: "true"
@@ -20,13 +20,13 @@ Use `cargoy` instead of raw `cargo check` / `cargo clippy` / `cargo test` to kee
   ```bash
   cargoy check
   ```
-  Returns deduplicated root-cause errors with full message (including `expected X, found Y` span labels), exact `file:line:col`, 1-line snippet, and rustc `fix:` suggestions (hiding warnings until errors reach 0). Only identical errors (same file + code + full message) are folded; distinct root causes stay separate.
+  Returns deduplicated root-cause errors with full message (including `expected X, found Y` span labels), exact `file:line:col`, code line with a `^^^` caret marker, up to 2 continuation lines for multi-line spans, related non-primary span labels, and rustc `fix:` suggestions (hiding warnings until errors reach 0). Identical errors (same file + code + message) fold with line hints; downstream symptoms (`E0599`/`E0308`/`E0277`/...) after a preceding root cause in the same file fold into it as `+N downstream: CODE@Lline` (pass `--no-cascade-fold` for exact listing).
 
 - **Structured JSON output (for scripts/harnesses)**:
   ```bash
   cargoy check --format json
   ```
-  Includes `schema` (`"cargoy.check/1"`), `ok` (false whenever cargo fails, even with zero compiler diagnostics), `cargo_rc`, `stats`, `errors`, `warnings`, and `stderr_tail` when cargo failed without diagnostics.
+  Includes `schema` (`"cargoy.check/1"`), `ok` (false whenever cargo fails, even with zero compiler diagnostics), `cargo_rc`, `stats` (including `raw_diagnostic_bytes`), `errors`, `warnings`, optional per-diagnostic `caret`/`context`/`related`/`downstream`, and `stderr_tail` when cargo failed without diagnostics or a build-script error would otherwise be hidden.
 
 - **Clippy / test**:
   ```bash

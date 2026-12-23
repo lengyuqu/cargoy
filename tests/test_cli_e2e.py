@@ -117,6 +117,8 @@ class CargoCheckE2ETests(unittest.TestCase):
             self.assertEqual(payload["cargo_rc"], proc.returncode)
             self.assertEqual(payload["errors"][0]["code"], "E0308")
             self.assertIn("expected `String`, found integer", payload["errors"][0]["msg"])
+            self.assertIn("raw_diagnostic_bytes", payload["stats"])
+            self.assertIn("caret", payload["errors"][0])
 
             self._make_crate(root, 'fn main() {\n    println!("ok");\n}\n')
             proc = _run(["check", "--format", "json"], root, env)

@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 **AI-native Rust build workflow CLI** — token-efficient diagnostics, scene-based Cargo presets, effective-config auditing, and worktree `target/` hygiene for AI coding loops.
 
-> Status: **early MVP (0.1.3)**. Python reference implementation, single file, zero pip dependencies. The public interface is small and may evolve before 1.0. Real-repository benchmarks and a compiled (Rust) distribution are planned.
+> Status: **early MVP (0.2.0)**. Python reference implementation, single file, zero pip dependencies. The public interface is small and may evolve before 1.0. Real-repository benchmarks and a compiled (Rust) distribution are planned.
 
 ## Why
 
@@ -73,13 +73,17 @@ Extra arguments are forwarded to cargo (`cargoy clippy --all-targets`). For `tes
 [cargoy] FAIL: 1 root err
 1. E0308 src/main.rs:4:21 | mismatched types: expected `String`, found `i32`
    code: let v: String = a::x();
+                         ^^^^^^
+   note: L4: expected due to this
    fix : try using a conversion method: .to_string() (MaybeIncorrect)
 ```
 
 - The headline includes the primary span label (`expected X, found Y`), which plain `mismatched types` messages omit.
-- `fix` keeps the suggestion's context message and rustc's applicability hint.
-- Folding requires the **same file + code + full message**; distinct root causes are never merged.
-- `--format json` returns a stable object: `schema` (`"cargoy.check/1"`), `ok` (false whenever cargo fails, even without compiler diagnostics), `cargo_rc`, `stats`, `errors`, `warnings`, plus `stderr_tail` / `test_output` when relevant.
+- Each diagnostic keeps a `^^^` caret marker under the primary span, up to two continuation lines for multi-line spans, and up to two non-primary span labels as `note:` entries.
+- `fix` keeps the suggestion's context message and rustc's applicability hint; overlong messages/fixes are truncated.
+- Identical errors (same file + code + message) fold with `@L` line hints. Downstream symptoms (`E0599`/`E0308`/`E0277`/`E0061`) that appear after a preceding root-cause error (unresolved import/type/name) in the same file fold into it as `+N downstream: CODE@Lline`; pass `--no-cascade-fold` for an exact listing. Distinct root causes are never merged.
+- `--format json` returns a stable object: `schema` (`"cargoy.check/1"`), `ok` (false whenever cargo fails, even without compiler diagnostics), `cargo_rc`, `stats` (`raw_bytes`, `raw_diagnostic_bytes`, …), `errors`, `warnings`, optional per-diagnostic `caret`/`context`/`related`/`downstream`, plus `stderr_tail` / `test_output` when relevant. Header compression stats use diagnostic-only bytes (`raw_diagnostic_bytes`).
+- Cargo-level stderr errors (e.g. a failing build script) are still surfaced as `[cargo stderr]` even when compiler diagnostics were parsed; dedup keys include both line and column.
 - Exit code: `0` on success; otherwise cargo's exit code (typically `101`) or `1`.
 
 ### Compression measurements
@@ -96,7 +100,7 @@ A reproducible real-repository benchmark harness (single repo and multi-worktree
 ## Known limitations
 
 - MVP is a Python reference implementation; startup is tens of milliseconds and requires Python 3.11+.
-- Compression is heuristic and intentionally conservative.
+- Compression and cascade folding are heuristic and intentionally conservative; use `--no-cascade-fold` when exact diagnostic listing matters more than brevity.
 - `doctor` parses the Cargo config chain with `tomllib`; on Python < 3.11 config auditing degrades silently.
 - No MCP server / watch mode yet.
 - Windows runtime behavior is untested.

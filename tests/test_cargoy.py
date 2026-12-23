@@ -132,7 +132,9 @@ class CompressionTests(unittest.TestCase):
 
     def test_root_cause_priority_sorts_unresolved_imports_first(self) -> None:
         lines = [
-            compiler_message(code="E0308", line=10),
+            # Line 1 is before the root cause at line 3, so cascade folding does not apply
+            # here and the sort order itself can be asserted.
+            compiler_message(code="E0308", line=1),
             compiler_message(
                 code="E0432",
                 message="unresolved import `foo`",
@@ -369,6 +371,151 @@ class PresetPortabilityTests(unittest.TestCase):
             content = cargoy.generate_config_toml("multi-worktree", "macos")
         self.assertIn('rustc-wrapper = "sccache"', content)
         self.assertNotIn("/opt/homebrew/bin/sccache", content)
+
+
+class ContextAndCascadeTests(unittest.TestCase):
+    def test_caret_context_and_related_span_labels(self) -> None:
+        msg = json.loads(compiler_message(line=4, col=21))
+        primary = msg["message"]["spans"][0]
+        primary["highlight_start"] = 21
+        primary["highlight_end"] = 27
+        primary["text"] = [
+            {"text": "    let v: String = a::x();", "highlight_start": 21, "highlight_end": 27},
+            {"text": "        .to_string()", "highlight_start": 1, "highlight_end": 1},
+        ]
+        msg["message"]["spans"].append(
+            {
+                "is_primary": False,
+                "file_name": "src/main.rs",
+                "line_start": 4,
+                "column_start": 12,
+                "label": "expected due to this",
+                "text": [],
+            }
+        )
+        res = cargoy.compress_cargo_json_stream([json.dumps(msg)])
+        diag = res["errors"][0]
+        self.assertEqual(diag.snippet, "let v: String = a::x();")
+        self.assertEqual(diag.caret, " " * 16 + "^^^^^^")
+        self.assertEqual(diag.context, [".to_string()"])
+        self.assertEqual(diag.related, ["L4: expected due to this"])
+        d = diag.to_dict()
+        self.assertEqual(d["caret"], diag.caret)
+        self.assertEqual(d["context"], diag.context)
+        self.assertEqual(d["related"], diag.related)
+
+    def test_message_is_truncated(self) -> None:
+        res = cargoy.compress_cargo_json_stream(
+            [compiler_message(message="x" * 500, label=None)]
+        )
+        diag = res["errors"][0]
+        self.assertEqual(len(diag.message), cargoy.MAX_MESSAGE_CHARS)
+        self.assertTrue(diag.message.endswith("..."))
+
+    def test_same_line_different_columns_stay_separate(self) -> None:
+        lines = [
+            compiler_message(line=4, col=5),
+            compiler_message(line=4, col=25),
+        ]
+        res = cargoy.compress_cargo_json_stream(lines)
+        self.assertEqual(len(res["errors"]), 2)
+        self.assertEqual(res["dupes_dropped"], 0)
+        self.assertEqual(res["folded_cascades"], 0)
+
+    def test_downstream_symptoms_fold_into_preceding_root_cause(self) -> None:
+        lines = [
+            compiler_message(
+                code="E0432",
+                message="unresolved import `missing`",
+                file="src/lib.rs",
+                line=2,
+                col=5,
+                label=None,
+                snippet="use missing::Thing;",
+            ),
+            compiler_message(
+                code="E0599",
+                message="no method named `foo` found for struct `Thing`",
+                file="src/lib.rs",
+                line=20,
+                col=9,
+                label=None,
+                snippet="thing.foo();",
+            ),
+            compiler_message(
+                code="E0308",
+                message="mismatched types",
+                file="src/lib.rs",
+                line=25,
+                col=9,
+                label="expected `i32`, found `&str`",
+                snippet="let n: i32 = s;",
+            ),
+        ]
+        res = cargoy.compress_cargo_json_stream(lines)
+        self.assertEqual(len(res["errors"]), 1)
+        root = res["errors"][0]
+        self.assertEqual(root.code, "E0432")
+        self.assertEqual(root.downstream, [("E0599", 20), ("E0308", 25)])
+        self.assertEqual(res["folded_cascades"], 2)
+        self.assertEqual(
+            root.to_dict()["downstream"],
+            [{"code": "E0599", "line": 20}, {"code": "E0308", "line": 25}],
+        )
+
+        res_no_fold = cargoy.compress_cargo_json_stream(lines, fold_cascades=False)
+        self.assertEqual(len(res_no_fold["errors"]), 3)
+        self.assertEqual(res_no_fold["folded_cascades"], 0)
+
+    def test_no_cascade_fold_before_root_or_across_files(self) -> None:
+        lines = [
+            compiler_message(code="E0308", file="src/lib.rs", line=1),
+            compiler_message(
+                code="E0432",
+                message="unresolved import `missing`",
+                file="src/lib.rs",
+                line=5,
+                label=None,
+            ),
+            compiler_message(
+                code="E0599",
+                message="no method named `foo` found for struct `Thing`",
+                file="src/other.rs",
+                line=50,
+                label=None,
+            ),
+        ]
+        res = cargoy.compress_cargo_json_stream(lines)
+        self.assertEqual(len(res["errors"]), 3)
+        self.assertEqual(res["folded_cascades"], 0)
+
+    def test_diagnostic_bytes_exclude_non_diagnostic_cargo_json(self) -> None:
+        artifact = json.dumps({"reason": "compiler-artifact", "filenames": ["x" * 500]})
+        diag_line = compiler_message()
+        res = cargoy.compress_cargo_json_stream([artifact, diag_line])
+        self.assertGreater(res["raw_bytes"], res["raw_diagnostic_bytes"])
+        self.assertEqual(res["raw_diagnostic_bytes"], len(diag_line.encode("utf-8")))
+
+
+class StderrRootErrorTests(unittest.TestCase):
+    def test_build_script_failure_is_extracted(self) -> None:
+        text = (
+            "   Compiling foo v0.1.0\n"
+            "warning: unused variable\n\n"
+            "error: failed to run custom build command for `foo v0.1.0`\n\n"
+            "--- stderr\n"
+            "thread 'main' panicked at build.rs:3:5:\n"
+            "boom\n"
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+        )
+        extracted = cargoy._stderr_root_errors(text)
+        self.assertEqual(extracted[0], "error: failed to run custom build command for `foo v0.1.0`")
+        self.assertIn("boom", extracted)
+        self.assertIn("thread 'main' panicked at build.rs:3:5:", extracted)
+
+    def test_summary_errors_are_ignored(self) -> None:
+        text = "error: could not compile `x` (bin \"x\") due to 2 previous errors\n"
+        self.assertEqual(cargoy._stderr_root_errors(text), [])
 
 
 if __name__ == "__main__":
