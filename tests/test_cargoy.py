@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import os
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -244,6 +248,127 @@ class DirStatsTests(unittest.TestCase):
             self.assertEqual(size, 15)
             self.assertGreater(latest, 0.0)
             self.assertEqual(cargoy.dir_stats(link), (0, 0.0))
+
+
+class VersionContractTests(unittest.TestCase):
+    def test_version_matches_skill_metadata_and_pyproject_is_dynamic(self) -> None:
+        repo = Path(__file__).resolve().parent.parent
+        skill = (repo / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn(f'version: "{cargoy.VERSION}"', skill)
+        with (repo / "pyproject.toml").open("rb") as f:
+            pyproject = tomllib.load(f)
+        self.assertIn("version", pyproject["project"].get("dynamic", []))
+        self.assertNotIn("version", pyproject["project"])
+        self.assertEqual(
+            pyproject["tool"]["setuptools"]["dynamic"]["version"]["attr"],
+            "cargoy.VERSION",
+        )
+
+
+class ProfileIncrementalTests(unittest.TestCase):
+    def _resolve(self, root: Path) -> tuple[str, str]:
+        env = {"CARGO_HOME": str(root / "cargo_home")}
+        with mock.patch.dict(os.environ, env, clear=False):
+            for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_INCREMENTAL"):
+                os.environ.pop(key, None)
+            chain = cargoy.cargo_config_chain(root)
+            return cargoy._effective_incremental(chain, root)
+
+    def test_profile_incremental_in_config_toml_is_honored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".cargo").mkdir()
+            cfg = root / ".cargo" / "config.toml"
+            cfg.write_text("[profile.dev]\nincremental = false\n", encoding="utf-8")
+            inc, inc_src = self._resolve(root)
+            self.assertEqual(inc, "0")
+            self.assertIn("[profile.dev].incremental", inc_src)
+            self.assertEqual(Path(inc_src.split(" [")[0]).resolve(), cfg.resolve())
+
+    def test_manifest_profile_overrides_config_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "config.toml").write_text(
+                "[profile.dev]\nincremental = false\n", encoding="utf-8"
+            )
+            manifest = root / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname = "t"\nversion = "0.1.0"\n\n[profile.dev]\nincremental = true\n',
+                encoding="utf-8",
+            )
+            inc, inc_src = self._resolve(root)
+            self.assertEqual(inc, "1")
+            self.assertEqual(Path(inc_src.split(" [")[0]).resolve(), manifest.resolve())
+
+    def test_config_env_incremental_overrides_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "config.toml").write_text(
+                '[env]\nCARGO_INCREMENTAL = "1"\n\n[profile.dev]\nincremental = false\n',
+                encoding="utf-8",
+            )
+            inc, inc_src = self._resolve(root)
+            self.assertEqual(inc, "1")
+            self.assertTrue(inc_src.endswith("[env]"))
+
+    def test_workspace_wrapper_resolution(self) -> None:
+        with mock.patch.dict(os.environ, {"RUSTC_WORKSPACE_WRAPPER": "sccache"}, clear=False):
+            wrapper, src = cargoy._effective_workspace_wrapper([])
+        self.assertEqual(wrapper, "sccache")
+        self.assertEqual(src, "env RUSTC_WORKSPACE_WRAPPER")
+
+
+class InitSafetyTests(unittest.TestCase):
+    def _run_init(self, root: Path, *, force: bool = False) -> tuple[int, str, str]:
+        args = argparse.Namespace(
+            profile="local-fast", os="macos", dir=str(root), write=True, force=force
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cargoy.cmd_init(args)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_refuses_to_overwrite_user_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".cargo").mkdir()
+            cfg = root / ".cargo" / "config.toml"
+            original = '[source.crates-io]\nreplace-with = "rsproxy"\n'
+            cfg.write_text(original, encoding="utf-8")
+            rc, _, err = self._run_init(root)
+            self.assertEqual(rc, 1)
+            self.assertIn("refusing to overwrite", err)
+            self.assertEqual(cfg.read_text(encoding="utf-8"), original)
+            self.assertFalse((root / ".cargo" / "config.toml.bak").exists())
+
+    def test_force_overwrites_with_backup_and_keeps_earlier_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".cargo").mkdir()
+            cfg = root / ".cargo" / "config.toml"
+            original = '[source.crates-io]\nreplace-with = "rsproxy"\n'
+            cfg.write_text(original, encoding="utf-8")
+            rc, _, _ = self._run_init(root, force=True)
+            self.assertEqual(rc, 0)
+            self.assertIn("# Generated by cargoy", cfg.read_text(encoding="utf-8"))
+            bak = root / ".cargo" / "config.toml.bak"
+            self.assertTrue(bak.exists())
+            self.assertEqual(bak.read_text(encoding="utf-8"), original)
+            rc, _, _ = self._run_init(root)
+            self.assertEqual(rc, 0)
+            backups = sorted((root / ".cargo").glob("config.toml.bak*"))
+            self.assertGreaterEqual(len(backups), 2)
+            self.assertEqual(bak.read_text(encoding="utf-8"), original)
+
+
+class PresetPortabilityTests(unittest.TestCase):
+    def test_multi_worktree_does_not_embed_absolute_sccache_path(self) -> None:
+        with mock.patch("cargoy.shutil.which", return_value="/opt/homebrew/bin/sccache"):
+            content = cargoy.generate_config_toml("multi-worktree", "macos")
+        self.assertIn('rustc-wrapper = "sccache"', content)
+        self.assertNotIn("/opt/homebrew/bin/sccache", content)
 
 
 if __name__ == "__main__":

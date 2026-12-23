@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cargoy"
-version = "0.1.2"
+dynamic = ["version"]
 description = "AI-native Rust build workflow CLI: token-efficient diagnostics, scene-based Cargo presets, config auditing, and worktree target hygiene."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,7 +12,7 @@ license = { text = "MIT OR Apache-2.0" }
 authors = [{ name = "yuqu" }]
 keywords = ["rust", "cargo", "ai-agents", "diagnostics", "cli"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "License :: OSI Approved :: MIT License",
     "License :: OSI Approved :: Apache Software License",
@@ -35,3 +35,6 @@ cargoy = "cargoy:main"
 
 [tool.setuptools]
 py-modules = ["cargoy"]
+
+[tool.setuptools.dynamic]
+version = { attr = "cargoy.VERSION" }

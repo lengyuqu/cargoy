@@ -4,7 +4,7 @@
 
 **面向 AI 编程循环的 Rust 构建工作流 CLI** —— token 高效的诊断压缩、分场景 Cargo 预设、有效配置审计，以及 worktree `target/` 磁盘清理。
 
-> 状态：**早期 MVP（0.1.2）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）分发已在计划中。
+> 状态：**早期 MVP（0.1.3）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）分发已在计划中。
 
 ## 为什么需要它
 
@@ -46,7 +46,7 @@ python3 cargoy.py --version
 ```bash
 cd <你的 Rust 仓库>
 cargoy doctor                              # 只读审计；存在冲突时退出码 1
-cargoy init --profile local-fast --write   # 写入 .cargo/config.toml（已有配置备份到 config.toml.bak）
+cargoy init --profile local-fast --write   # 写入 .cargo/config.toml（非 cargoy 生成的配置需 --force）
 cargoy check                               # 压缩后的根因诊断
 ```
 
@@ -60,8 +60,10 @@ cargoy check                               # 压缩后的根因诊断
 | `cargoy test --no-run` | 仅编译测试 |
 | `cargoy doctor` | 审计生效配置、wrapper/incremental 冲突、链接器/平台不匹配、工具链问题、worktree target 体积 |
 | `cargoy init --profile local-fast --write` | 增量 ON、`[build] rustc-wrapper = ""`（中和继承来的全局 sccache）、平台自适应链接器、`debug = "line-tables-only"` |
-| `cargoy init --profile multi-worktree --write` | 开启 sccache wrapper、`CARGO_INCREMENTAL = "0"`、按 worktree 隔离 `target/` |
+| `cargoy init --profile multi-worktree --write` | `rustc-wrapper = "sccache"`（从 PATH 解析）、`CARGO_INCREMENTAL = "0"`、按 worktree 隔离 `target/` |
 | `cargoy gc [--apply] [--stale-days N]` | 预演/删除陈旧的次级 worktree `target/`（以树内最新文件时间判断陈旧；符号链接 target 跳过） |
+
+`init --write` 遇到非 cargoy 生成的 `.cargo/config.toml` 会拒绝覆盖，需显式加 `--force`。备份不会覆盖旧备份：第一份叫 `config.toml.bak`，之后使用带时间戳的文件名。
 
 额外参数会直接转发给 cargo（如 `cargoy clippy --all-targets`）。`test` 子命令会自动把 `--nocapture`、`--test-threads`、`--exact`、`--skip` 等 libtest 参数移到 `--` 之后；也可以显式写成 `cargoy test -- --nocapture`。
 
@@ -77,7 +79,7 @@ cargoy check                               # 压缩后的根因诊断
 - 标题会拼接 primary span 的 label（如 `expected X, found Y`），补齐原始 `mismatched types` 缺失的关键信息。
 - `fix` 保留子提示的上下文说明以及 rustc 的适用性标注。
 - 仅当**同文件 + 同错误码 + 完整消息**都相同时才折叠；不同根因绝不合并。
-- `--format json` 返回稳定结构：`ok`（cargo 失败即为 false，即使没有解析到编译诊断）、`cargo_rc`、`stats`、`errors`、`warnings`，必要时附带 `stderr_tail` / `test_output`。
+- `--format json` 返回稳定结构：`schema`（`"cargoy.check/1"`）、`ok`（cargo 失败即为 false，即使没有解析到编译诊断）、`cargo_rc`、`stats`、`errors`、`warnings`，必要时附带 `stderr_tail` / `test_output`。
 - 退出码：成功为 `0`；失败时为 cargo 的退出码（通常 `101`）或 `1`。
 
 ### 压缩效果

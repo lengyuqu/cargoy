@@ -4,9 +4,9 @@ description: Run token-efficient Rust check/clippy/test diagnostics and manage w
 compatibility: Requires `cargoy` on PATH (Python 3.11+ for the current script) and cargo/rustc; git for worktree features; sccache for the multi-worktree preset. Harness-agnostic; any shell-capable agent.
 license: MIT OR Apache-2.0
 metadata:
-  version: "0.1.2"
+  version: "0.1.3"
   author: "yuqu"
-  last_updated: "2026-12-18"
+  last_updated: "2026-12-23"
   agent_created: "true"
 ---
 
@@ -26,7 +26,7 @@ Use `cargoy` instead of raw `cargo check` / `cargo clippy` / `cargo test` to kee
   ```bash
   cargoy check --format json
   ```
-  Includes `ok` (false whenever cargo fails, even with zero compiler diagnostics), `cargo_rc`, `stats`, `errors`, `warnings`, and `stderr_tail` when cargo failed without diagnostics.
+  Includes `schema` (`"cargoy.check/1"`), `ok` (false whenever cargo fails, even with zero compiler diagnostics), `cargo_rc`, `stats`, `errors`, `warnings`, and `stderr_tail` when cargo failed without diagnostics.
 
 - **Clippy / test**:
   ```bash
@@ -42,12 +42,12 @@ Use `cargoy` instead of raw `cargo check` / `cargo clippy` / `cargo test` to kee
   cargoy doctor
   ```
 
-- **Generate platform-adaptive `.cargo/config.toml` preset**:
+- **Generate platform-adaptive `.cargo/config.toml` preset** (refuses to overwrite a non-cargoy config unless `--force` is passed; backups are timestamped when needed):
   - Single-repo rapid edits (incremental ON, inherited `rustc-wrapper` neutralized via `[build] rustc-wrapper = ""`, fast OS linker):
     ```bash
     cargoy init --profile local-fast --write
     ```
-  - Multi-agent `git worktree` parallel dev (sccache ON, incremental OFF, per-worktree target/):
+  - Multi-agent `git worktree` parallel dev (sccache via PATH, incremental OFF, per-worktree target/):
     ```bash
     cargoy init --profile multi-worktree --write
     ```

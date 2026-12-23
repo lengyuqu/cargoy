@@ -35,7 +35,8 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 
-VERSION = "0.1.2-mvp"
+VERSION = "0.1.3"
+SCHEMA_CHECK = "cargoy.check/1"
 
 # Error codes that frequently cause downstream cascading noise in the same file
 ROOT_CAUSE_PRIORITY = {
@@ -341,8 +342,23 @@ def _effective_rustc_wrapper(chain: list[CargoConfigSource]) -> tuple[str, str]:
     return "", "default (no wrapper)"
 
 
+def _effective_workspace_wrapper(chain: list[CargoConfigSource]) -> tuple[str, str]:
+    if "RUSTC_WORKSPACE_WRAPPER" in os.environ:
+        return os.environ["RUSTC_WORKSPACE_WRAPPER"].strip(), "env RUSTC_WORKSPACE_WRAPPER"
+    for src in chain:
+        build = src.data.get("build")
+        if isinstance(build, dict) and isinstance(build.get("rustc-workspace-wrapper"), str):
+            return build["rustc-workspace-wrapper"].strip(), str(src.path)
+    return "", "default (no workspace wrapper)"
+
+
 def _effective_incremental(chain: list[CargoConfigSource], cwd: Path) -> tuple[str, str]:
-    """Return (value, source). value is '' when Cargo's dev default (implicit incremental) applies."""
+    """Return (value, source). value is '' when Cargo's dev default (implicit incremental) applies.
+
+    Precedence mirrors Cargo: env CARGO_INCREMENTAL -> config [env] CARGO_INCREMENTAL ->
+    explicit Cargo.toml [profile.dev].incremental -> config-chain [profile.dev].incremental
+    (config profiles act as defaults that Cargo.toml can override) -> implicit dev default.
+    """
     if "CARGO_INCREMENTAL" in os.environ:
         return os.environ["CARGO_INCREMENTAL"].strip(), "env CARGO_INCREMENTAL"
     for src in chain:
@@ -360,6 +376,12 @@ def _effective_incremental(chain: list[CargoConfigSource], cwd: Path) -> tuple[s
         inc = dev.get("incremental")
         if isinstance(inc, bool):
             return ("1" if inc else "0"), f"{manifest} [profile.dev].incremental"
+    for src in chain:
+        prof = src.data.get("profile") if isinstance(src.data.get("profile"), dict) else {}
+        dev = prof.get("dev") if isinstance(prof.get("dev"), dict) else {}
+        inc = dev.get("incremental")
+        if isinstance(inc, bool):
+            return ("1" if inc else "0"), f"{src.path} [profile.dev].incremental"
     return "", "default (cargo dev default: implicit incremental)"
 
 
@@ -444,6 +466,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     chain = cargo_config_chain(cwd)
     wrapper, wrapper_src = _effective_rustc_wrapper(chain)
+    ws_wrapper, ws_wrapper_src = _effective_workspace_wrapper(chain)
     inc_val, inc_src = _effective_incremental(chain, cwd)
     target_dir, target_src = _effective_target_dir(chain)
 
@@ -464,6 +487,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"  sccache    : {sccache or 'not installed'}")
     print(f"  linker     : {linker['name']} ({linker['note']})")
     print(f"  wrapper    : {wrapper or '(disabled)'} <- {_fmt_src(wrapper_src)}")
+    if ws_wrapper:
+        print(f"  ws-wrapper : {ws_wrapper} <- {_fmt_src(ws_wrapper_src)}")
     inc_show = inc_val if inc_val else "unset (implicit dev incremental)"
     print(f"  incremental: {inc_show} <- {_fmt_src(inc_src)}")
     if target_dir:
@@ -472,20 +497,36 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     conflicts: list[str] = []
     advisories: list[str] = []
 
-    uses_sccache = _is_sccache(wrapper)
+    wrapper_entries: list[tuple[str, str, str]] = []
+    if wrapper:
+        kind = "RUSTC_WRAPPER" if wrapper_src == "env RUSTC_WRAPPER" else "build.rustc-wrapper"
+        wrapper_entries.append((wrapper, wrapper_src, kind))
+    if ws_wrapper:
+        kind = (
+            "RUSTC_WORKSPACE_WRAPPER"
+            if ws_wrapper_src == "env RUSTC_WORKSPACE_WRAPPER"
+            else "build.rustc-workspace-wrapper"
+        )
+        wrapper_entries.append((ws_wrapper, ws_wrapper_src, kind))
+
+    sccache_wrappers = [(w, s, k) for w, s, k in wrapper_entries if _is_sccache(w)]
+    uses_sccache = bool(sccache_wrappers)
     inc_on = inc_val in ("1", "true")
     inc_off = inc_val in ("0", "false")
 
-    if uses_sccache:
-        if not _wrapper_binary_exists(wrapper):
-            conflicts.append(
-                f"WRAPPER MISSING: rustc-wrapper is `{wrapper}` ({_fmt_src(wrapper_src)}) but the binary was not found. "
-                "Install sccache or disable the wrapper (`cargoy init --profile local-fast --write`)."
-            )
+    missing_reported: set[str] = set()
+    for w, w_src, kind in sccache_wrappers:
+        if not _wrapper_binary_exists(w):
+            if w not in missing_reported:
+                missing_reported.add(w)
+                conflicts.append(
+                    f"WRAPPER MISSING: {kind} is `{w}` ({_fmt_src(w_src)}) but the binary was not found. "
+                    "Install sccache or disable the wrapper (`cargoy init --profile local-fast --write`)."
+                )
         if inc_on:
-            if wrapper_src == "env RUSTC_WRAPPER":
+            if w_src.startswith("env "):
                 hint = (
-                    "RUSTC_WRAPPER comes from the environment and overrides project config: "
+                    f"{kind} comes from the environment and overrides project config: "
                     "unset it in the shell or use the `multi-worktree` profile (CARGO_INCREMENTAL=0)."
                 )
             else:
@@ -494,14 +535,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     "neutralize an inherited wrapper), or use `multi-worktree` (CARGO_INCREMENTAL=0)."
                 )
             conflicts.append(
-                f"CONFLICT: sccache wrapper `{wrapper}` ({_fmt_src(wrapper_src)}) with CARGO_INCREMENTAL={inc_val} "
-                f"({_fmt_src(inc_src)}). sccache refuses incremental builds (exit 101, zero compiler diagnostics). {hint}"
+                f"CONFLICT: sccache wrapper `{w}` ({kind}, {_fmt_src(w_src)}) with incremental enabled "
+                f"(value {inc_val} from {_fmt_src(inc_src)}). sccache refuses incremental builds "
+                f"(exit 101, zero compiler diagnostics). {hint}"
             )
-        elif not inc_off:
-            advisories.append(
-                "sccache is active with Cargo's implicit incremental dev builds: sccache only caches the "
-                "non-incremental units. For worktree/CI workloads prefer `CARGO_INCREMENTAL=0` (the `multi-worktree` profile)."
-            )
+    if uses_sccache and not inc_on and not inc_off:
+        advisories.append(
+            "sccache is active with Cargo's implicit incremental dev builds: sccache only caches the "
+            "non-incremental units. For worktree/CI workloads prefer `CARGO_INCREMENTAL=0` (the `multi-worktree` profile)."
+        )
 
     mold_hit = _config_mention(chain, ("fuse-ld=mold",))
     if mold_hit and os_key != "linux":
@@ -583,11 +625,11 @@ def generate_config_toml(profile: str, os_key: str) -> str:
             ]
         )
     elif profile == "multi-worktree":
-        sccache_bin = shutil.which("sccache") or "sccache"
         lines.extend(
             [
                 "[build]",
-                f'rustc-wrapper = "{sccache_bin}"',
+                "# Resolve sccache from PATH so this config stays portable across machines and CI runners.",
+                'rustc-wrapper = "sccache"',
                 "",
                 "[env]",
                 "# REQUIRED for sccache: sccache cannot cache incremental compilation artifacts",
@@ -627,6 +669,20 @@ def generate_config_toml(profile: str, os_key: str) -> str:
     return "\n".join(lines)
 
 
+def _backup_config(cfg_file: Path, target_dir: Path) -> Path:
+    """Back up an existing config without ever overwriting an earlier backup."""
+    backup = target_dir / "config.toml.bak"
+    if backup.exists():
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = target_dir / f"config.toml.bak-{stamp}"
+        n = 2
+        while backup.exists():
+            backup = target_dir / f"config.toml.bak-{stamp}-{n}"
+            n += 1
+    shutil.copy2(cfg_file, backup)
+    return backup
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     os_key, _ = detect_platform()
     if args.os:
@@ -641,17 +697,39 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     if not args.write:
         print(f"# --- Preview (.cargo/config.toml) for profile={args.profile}, os={os_key} ---")
-        print("# Pass `--write` to apply (existing config will be backed up to config.toml.bak)\n")
+        print("# Pass `--write` to apply. An existing config is refused unless it was generated by cargoy")
+        print("# or `--force` is given; any backup uses config.toml.bak (or a timestamped name if it exists).\n")
         print(content)
         return 0
 
     target_dir = Path(args.dir).resolve() / ".cargo"
     target_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = target_dir / "config.toml"
+    legacy_cfg = target_dir / "config"
+    if legacy_cfg.is_file():
+        print(
+            f"[cargoy] WARN: legacy {legacy_cfg} also exists; Cargo warns when both `.cargo/config` and "
+            "`.cargo/config.toml` are present. Remove or migrate the legacy file.",
+            file=sys.stderr,
+        )
+
     if cfg_file.exists():
-        backup = target_dir / "config.toml.bak"
-        shutil.copy2(cfg_file, backup)
+        existing = cfg_file.read_text(encoding="utf-8", errors="ignore")
+        header = "\n".join(existing.splitlines()[:3])
+        cargoy_generated = "# Generated by cargoy" in header
+        if not cargoy_generated and not getattr(args, "force", False):
+            print(
+                f"[cargoy] ERROR: {cfg_file} exists and was not generated by cargoy; refusing to overwrite.",
+                file=sys.stderr,
+            )
+            print(
+                "[cargoy] Back it up or merge manually, or re-run with `--force` (a backup is written first).",
+                file=sys.stderr,
+            )
+            return 1
+        backup = _backup_config(cfg_file, target_dir)
         print(f"[cargoy] Backed up existing config to {backup}")
+
     cfg_file.write_text(content, encoding="utf-8")
     print(f"[cargoy] Wrote {cfg_file} (profile={args.profile}, os={os_key})")
 
@@ -1015,6 +1093,7 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
 
     if args.format == "json":
         payload: dict[str, Any] = {
+            "schema": SCHEMA_CHECK,
             "ok": ok,
             "cargo_rc": cargo_rc,
             "stats": {
@@ -1154,6 +1233,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--os", choices=["linux", "macos", "windows"], default=None, help="Override detected OS.")
     p_init.add_argument("--dir", default=".", help="Project directory (default: .)")
     p_init.add_argument("--write", action="store_true", help="Write .cargo/config.toml (default is dry-run preview).")
+    p_init.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing .cargo/config.toml not generated by cargoy (a backup is written first).",
+    )
     p_init.set_defaults(func=cmd_init)
 
     # check / clippy / test
