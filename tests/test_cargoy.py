@@ -669,7 +669,7 @@ class WorkspaceAndSymlinkTests(unittest.TestCase):
             self.assertTrue(info["broken"])
 
             worktrees = [{"path": str(root), "branch": "refs/heads/main"}]
-            env = {"CARGO_HOME": str(root / "cargo_home")}
+            env = {"CARGO_HOME": str(root / "cargo_home"), "CARGOY_CONFIG": ""}
             doc_out = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=False),
@@ -678,15 +678,18 @@ class WorkspaceAndSymlinkTests(unittest.TestCase):
             ):
                 os.environ.pop("RUSTC_WRAPPER", None)
                 os.environ.pop("CARGO_INCREMENTAL", None)
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
                 rc = cargoy.cmd_doctor(argparse.Namespace(dir=str(root), sizes=False))
             self.assertEqual(rc, 1)
             self.assertIn("BROKEN TARGET SYMLINK", doc_out.getvalue())
 
             gc_out = io.StringIO()
             with (
+                mock.patch.dict(os.environ, {"CARGOY_CONFIG": ""}, clear=False),
                 mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
                 contextlib.redirect_stdout(gc_out),
             ):
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
                 rc_gc = cargoy.cmd_gc(
                     argparse.Namespace(dir=str(root), stale_days=3.0, apply=False, prune=False, follow_symlinks_under=None)
                 )
@@ -734,9 +737,11 @@ class WorkspaceAndSymlinkTests(unittest.TestCase):
 
             gc_out = io.StringIO()
             with (
+                mock.patch.dict(os.environ, {"CARGOY_CONFIG": ""}, clear=False),
                 mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
                 contextlib.redirect_stdout(gc_out),
             ):
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
                 rc = cargoy.cmd_gc(
                     argparse.Namespace(
                         dir=str(main_wt),
@@ -893,6 +898,7 @@ class HardlinkAndGcV05Tests(unittest.TestCase):
                 {"path": str(dirty_wt), "branch": "refs/heads/feat-dirty"},
             ]
             with (
+                mock.patch.dict(os.environ, {"CARGOY_CONFIG": ""}, clear=False),
                 mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
                 mock.patch("cargoy._is_worktree_merged", return_value=True),
                 mock.patch(
@@ -902,6 +908,7 @@ class HardlinkAndGcV05Tests(unittest.TestCase):
                 mock.patch("cargoy.dir_stats", return_value=(1024, time.time())) as m_stats,
                 mock.patch("cargoy.dir_stale_scan", return_value=(False, 0, time.time())),
             ):
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     rc = cargoy.cmd_gc(
@@ -1122,6 +1129,7 @@ class DoctorV05AdvisoriesTests(unittest.TestCase):
                 "CARGO_HOME": str(root / "cargo_home"),
                 "CARGO_INCREMENTAL": "0",
                 "SCCACHE_ENDPOINT": "http://127.0.0.1:9999",
+                "CARGOY_CONFIG": "",
             }
             out = io.StringIO()
             with (
@@ -1151,6 +1159,256 @@ class DoctorV05AdvisoriesTests(unittest.TestCase):
             self.assertIn("target/debug/incremental/", text)
             self.assertIn("Cargo.toml lacks `[profile.dev]`", text)
             self.assertIn("outdated cargoy managed block in AGENTS.md", text)
+
+
+class V06ConfigJsonAndSweepTests(unittest.TestCase):
+    @staticmethod
+    def _backdate(path: Path, days: float = 5.0) -> None:
+        old = time.time() - days * 86400
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in dirs + files:
+                os.utime(os.path.join(root, name), (old, old))
+        os.utime(path, (old, old))
+
+    def test_user_config_env_and_cli_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cfg_dir = root / "from_cfg"
+            env_dir = root / "from_env"
+            cli_dir = root / "from_cli"
+            for d in (cfg_dir, env_dir, cli_dir):
+                d.mkdir()
+            cfg_file = root / "config.toml"
+            cfg_file.write_text(
+                f'[gc]\nfollow_symlinks_under = ["{cfg_dir}"]\nstale_days = 7.5\n\n'
+                '[doctor]\nignore_advisories = ["Shim", "dev-profile"]\n',
+                encoding="utf-8",
+            )
+            env = {
+                "CARGOY_CONFIG": str(cfg_file),
+                "CARGOY_FOLLOW_SYMLINKS_UNDER": str(env_dir),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                user_cfg = cargoy._load_user_config()
+                roots = cargoy._merge_allowed_symlink_roots([str(cli_dir)], user_cfg)
+            self.assertEqual(user_cfg["stale_days"], 7.5)
+            self.assertEqual(user_cfg["ignore_advisories"], {"shim", "dev-profile"})
+            self.assertEqual(roots, [cli_dir, env_dir, cfg_dir])
+
+            with mock.patch.dict(os.environ, {"CARGOY_CONFIG": ""}, clear=False):
+                empty = cargoy._load_user_config()
+            self.assertEqual(empty["follow_symlinks_under"], [])
+            self.assertIsNone(empty["stale_days"])
+            self.assertEqual(empty["ignore_advisories"], set())
+
+    def test_doctor_default_l0_size_partial_profile_nextest_shim_ignore_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "config.toml").write_text('[build]\nrustc-wrapper = "sccache"\n', encoding="utf-8")
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+                '[profile.dev]\ndebug = "line-tables-only"\n\n'
+                '[profile.dev.package."*"]\nopt-level = 2\n',
+                encoding="utf-8",
+            )
+            (root / "target").mkdir()
+            l0 = root / "l0_cache"
+            l0.mkdir()
+            (l0 / "obj").write_bytes(b"a" * 1024)
+            probe = {
+                "ok": True,
+                "location": "Multi-level (2 levels)",
+                "cache_size": None,
+                "max_cache_size": 10 * 1024,
+                "hits": 2,
+                "misses": 2,
+                "timeouts": 0,
+                "read_errors": 0,
+                "write_errors": 0,
+                "cache_errors": 0,
+                "levels": [{"name": "L0 (disk)", "location": f'Local disk: "{l0}"', "hits": 2, "misses": 2, "write_failures": 0}],
+            }
+            env = {"CARGO_HOME": str(root / "cargo_home"), "CARGO_INCREMENTAL": "0", "CARGOY_CONFIG": ""}
+
+            def fake_which(name: str) -> str | None:
+                if name == "cargo-nextest":
+                    return "/home/u/.local/share/mise/shims/cargo-nextest"
+                if name in ("rustc", "cargo"):
+                    return f"/usr/bin/{name}"
+                if name == "sccache":
+                    return "/opt/homebrew/bin/sccache"
+                return None
+
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                mock.patch("cargoy.shutil.which", side_effect=fake_which),
+                mock.patch("cargoy.run_cmd_capture", return_value=(0, "rustc 1.100.1", "")),
+                mock.patch("cargoy._probe_sccache_stats", return_value=probe),
+                contextlib.redirect_stdout(out),
+            ):
+                os.environ.pop("RUSTC_WRAPPER", None)
+                os.environ.pop("RUSTC_WORKSPACE_WRAPPER", None)
+                os.environ.pop("SCCACHE_ENDPOINT", None)
+                rc = cargoy.cmd_doctor(argparse.Namespace(dir=str(root), sizes=False, format="json"))
+
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["schema"], "cargoy.doctor/1")
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["sccache"]["cache_size_bytes"], 1024)
+            codes = {item["code"] for item in payload["advisories"]}
+            self.assertIn("shim", codes)
+            self.assertIn("dev-profile", codes)
+            shim_msg = next(item["message"] for item in payload["advisories"] if item["code"] == "shim")
+            self.assertIn("cargo-nextest", shim_msg)
+
+            # With debug = false and ignore_advisories = ["shim"], both advisories clear.
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+                '[profile.dev]\ndebug = "line-tables-only"\n\n'
+                '[profile.dev.package."*"]\nopt-level = 2\ndebug = false\n',
+                encoding="utf-8",
+            )
+            cfg = root / "cargoy.toml"
+            cfg.write_text('[doctor]\nignore_advisories = ["shim"]\n', encoding="utf-8")
+            out2 = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {**env, "CARGOY_CONFIG": str(cfg)}, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                mock.patch("cargoy.shutil.which", side_effect=fake_which),
+                mock.patch("cargoy.run_cmd_capture", return_value=(0, "rustc 1.100.1", "")),
+                mock.patch("cargoy._probe_sccache_stats", return_value=probe),
+                contextlib.redirect_stdout(out2),
+            ):
+                os.environ.pop("RUSTC_WRAPPER", None)
+                os.environ.pop("RUSTC_WORKSPACE_WRAPPER", None)
+                os.environ.pop("SCCACHE_ENDPOINT", None)
+                cargoy.cmd_doctor(argparse.Namespace(dir=str(root), sizes=False, format="json"))
+            payload2 = json.loads(out2.getvalue())
+            self.assertEqual(payload2["advisories"], [])
+
+    def test_gc_sweep_incremental_multi_wt_hashes_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main_wt = root / "main"
+            sec_wt = root / "sec"
+            (main_wt / ".cargo").mkdir(parents=True)
+            (main_wt / ".cargo" / "config.toml").write_text(
+                '[build]\nrustc-wrapper = "sccache"\n\n[profile.dev]\nincremental = false\n',
+                encoding="utf-8",
+            )
+            # Create build hashes in BOTH main and active secondary worktree
+            for wt_dir in (main_wt, sec_wt):
+                old_h = wt_dir / "target" / "debug" / "build" / "crate_x" / "0000000000000001"
+                new_h = wt_dir / "target" / "debug" / "build" / "crate_x" / "0000000000000002"
+                (old_h / "out").mkdir(parents=True)
+                (old_h / "out" / "o").write_bytes(b"o" * 40)
+                (new_h / "out").mkdir(parents=True)
+                (new_h / "out" / "n").write_bytes(b"n" * 10)
+                self._backdate(old_h, days=6.0)
+                inc = wt_dir / "target" / "debug" / "incremental"
+                inc.mkdir(parents=True)
+                (inc / "stale.bin").write_bytes(b"i" * 20)
+
+            worktrees = [
+                {"path": str(main_wt), "branch": "refs/heads/main"},
+                {"path": str(sec_wt), "branch": "refs/heads/active"},
+            ]
+            env = {"CARGO_HOME": str(root / "cargo_home"), "CARGOY_CONFIG": ""}
+
+            # Dry-run JSON: sweeps both retained targets for hashes + incremental dirs
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                contextlib.redirect_stdout(out),
+            ):
+                os.environ.pop("RUSTC_WRAPPER", None)
+                os.environ.pop("CARGO_INCREMENTAL", None)
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
+                rc = cargoy.cmd_gc(
+                    argparse.Namespace(
+                        dir=str(main_wt),
+                        stale_days=3.0,
+                        apply=False,
+                        merged=False,
+                        sizes=False,
+                        sweep_build_hashes=True,
+                        sweep_incremental=True,
+                        format="json",
+                        prune=False,
+                        follow_symlinks_under=None,
+                    )
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(out.getvalue())
+            self.assertEqual(data["schema"], "cargoy.gc/1")
+            self.assertTrue(data["ok"])
+            self.assertEqual(len(data["build_hashes"]), 2)
+            self.assertEqual(len(data["incremental_dirs"]), 2)
+            self.assertEqual(data["reclaimable_bytes"], 120)
+
+            # Skip incremental sweep when CARGO_INCREMENTAL=1
+            out_skip = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {**env, "CARGO_INCREMENTAL": "1"}, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                contextlib.redirect_stdout(out_skip),
+            ):
+                os.environ.pop("RUSTC_WRAPPER", None)
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
+                cargoy.cmd_gc(
+                    argparse.Namespace(
+                        dir=str(main_wt),
+                        stale_days=3.0,
+                        apply=False,
+                        merged=False,
+                        sizes=False,
+                        sweep_build_hashes=False,
+                        sweep_incremental=True,
+                        format="json",
+                        prune=False,
+                        follow_symlinks_under=None,
+                    )
+                )
+            skip_data = json.loads(out_skip.getvalue())
+            self.assertEqual(skip_data["incremental_dirs"], [])
+            self.assertIn("incremental is enabled", skip_data["incremental_skipped_reason"])
+
+            # Apply deletes old hashes and incremental dirs across both worktrees, keeps newest hashes
+            out_apply = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                contextlib.redirect_stdout(out_apply),
+            ):
+                os.environ.pop("RUSTC_WRAPPER", None)
+                os.environ.pop("CARGO_INCREMENTAL", None)
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
+                rc_apply = cargoy.cmd_gc(
+                    argparse.Namespace(
+                        dir=str(main_wt),
+                        stale_days=3.0,
+                        apply=True,
+                        merged=False,
+                        sizes=False,
+                        sweep_build_hashes=True,
+                        sweep_incremental=True,
+                        format="json",
+                        prune=False,
+                        follow_symlinks_under=None,
+                    )
+                )
+            self.assertEqual(rc_apply, 0)
+            apply_data = json.loads(out_apply.getvalue())
+            self.assertEqual(apply_data["reclaimed_bytes"], 120)
+            for wt_dir in (main_wt, sec_wt):
+                self.assertFalse((wt_dir / "target" / "debug" / "build" / "crate_x" / "0000000000000001").exists())
+                self.assertTrue((wt_dir / "target" / "debug" / "build" / "crate_x" / "0000000000000002").exists())
+                self.assertFalse((wt_dir / "target" / "debug" / "incremental").exists())
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ def _isolated_env(cargo_home: Path) -> dict[str, str]:
     env = os.environ.copy()
     env["CARGO_HOME"] = str(cargo_home)
     env["CARGO_NET_OFFLINE"] = "true"
+    env["CARGOY_CONFIG"] = ""
     for key in (
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
@@ -37,6 +38,7 @@ def _isolated_env(cargo_home: Path) -> dict[str, str]:
         "RUSTFLAGS",
         "SCCACHE_ENDPOINT",
         "NEXTEST_STATUS_LEVEL",
+        "CARGOY_FOLLOW_SYMLINKS_UNDER",
     ):
         env.pop(key, None)
     return env
@@ -358,6 +360,34 @@ class GcCliTests(unittest.TestCase):
             self.assertTrue((wt_unmerged / "target").exists())
             self.assertFalse(old_hash.exists())
             self.assertTrue(new_hash.exists())
+
+    def test_doctor_and_gc_json_cli_contracts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main = root / "repo"
+            main.mkdir()
+            self._git(["init", "-q", "-b", "main"], main)
+            self._git(["config", "user.email", "test@example.com"], main)
+            self._git(["config", "user.name", "test"], main)
+            (main / "Cargo.toml").write_text(MINIMAL_MANIFEST, encoding="utf-8")
+            (main / ".gitignore").write_text("target/\n", encoding="utf-8")
+            self._git(["add", "."], main)
+            self._git(["commit", "-qm", "init"], main)
+            env = _isolated_env(root / "cargo_home")
+
+            doc = _run(["doctor", "--dir", str(main), "--format", "json"], main, env)
+            self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+            doc_json = json.loads(doc.stdout)
+            self.assertEqual(doc_json["schema"], "cargoy.doctor/1")
+            self.assertIs(doc_json["ok"], True)
+            self.assertIsInstance(doc_json["advisories"], list)
+
+            gc = _run(["gc", "--dir", str(main), "--format", "json"], main, env)
+            self.assertEqual(gc.returncode, 0, gc.stdout + gc.stderr)
+            gc_json = json.loads(gc.stdout)
+            self.assertEqual(gc_json["schema"], "cargoy.gc/1")
+            self.assertIs(gc_json["ok"], True)
+            self.assertEqual(gc_json["reclaimable_bytes"], 0)
 
 
 if __name__ == "__main__":
