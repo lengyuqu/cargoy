@@ -18,6 +18,7 @@ Solves three concrete pain points in AI-assisted & multi-worktree Rust workflows
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import platform
@@ -41,7 +42,7 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 SCHEMA_CHECK = "cargoy.check/1"
 SCHEMA_DOCTOR = "cargoy.doctor/1"
 SCHEMA_GC = "cargoy.gc/1"
@@ -134,43 +135,69 @@ def detect_platform() -> tuple[str, str]:
     return os_key, arch
 
 
-def detect_best_linker(os_key: str) -> dict[str, Any]:
+def _find_bundled_rust_lld() -> str | None:
+    if not shutil.which("rustc"):
+        return None
+    rc, out, _ = run_cmd_capture(["rustc", "--print", "sysroot"])
+    if rc != 0 or not out.strip():
+        return None
+    sysroot = Path(out.strip())
+    exe = "rust-lld.exe" if sys.platform == "win32" else "rust-lld"
+    for hit in sysroot.glob(f"lib/rustlib/*/bin/{exe}"):
+        if hit.is_file():
+            return str(hit)
+    return None
+
+
+def detect_best_linker(os_key: str, preferred_linker: str | None = None) -> dict[str, Any]:
     """Return platform-adaptive linker recommendation and cargo config lines."""
+    pref = (preferred_linker or "auto").strip().lower()
+
     if os_key == "linux":
+        target_cfg = 'target.\'cfg(target_os = "linux")\''
+        if pref in ("default", "msvc"):
+            return {
+                "name": "system default (ld)",
+                "available": True,
+                "target_cfg": target_cfg,
+                "linker": None,
+                "rustflags": [],
+                "note": "Keeping system default linker (`--linker default`).",
+            }
         clang = shutil.which("clang")
         mold = shutil.which("mold")
         lld = shutil.which("lld") or shutil.which("ld.lld")
-        if mold and clang:
-            return {
-                "name": "mold (via clang)",
-                "available": True,
-                "target_cfg": 'target.\'cfg(target_os = "linux")\'',
-                "linker": "clang",
-                "rustflags": ["-C", "link-arg=-fuse-ld=mold"],
-                "note": "Fastest linker on Linux.",
-            }
-        if mold:
+        if pref == "mold" or (pref == "auto" and mold):
+            if clang:
+                return {
+                    "name": "mold (via clang)",
+                    "available": bool(mold),
+                    "target_cfg": target_cfg,
+                    "linker": "clang",
+                    "rustflags": ["-C", "link-arg=-fuse-ld=mold"],
+                    "note": "Fastest linker on Linux.",
+                }
             return {
                 "name": "mold (via gcc)",
-                "available": True,
-                "target_cfg": 'target.\'cfg(target_os = "linux")\'',
+                "available": bool(mold),
+                "target_cfg": target_cfg,
                 "linker": None,
                 "rustflags": ["-C", "link-arg=-fuse-ld=mold"],
                 "note": "Using mold via default cc driver (install clang if gcc < 12 rejects -fuse-ld=mold).",
             }
-        if lld and clang:
+        if pref == "lld" or (pref == "auto" and lld and clang):
             return {
-                "name": "lld (via clang)",
-                "available": True,
-                "target_cfg": 'target.\'cfg(target_os = "linux")\'',
-                "linker": "clang",
+                "name": "lld (via clang)" if clang else "lld",
+                "available": bool(lld),
+                "target_cfg": target_cfg,
+                "linker": "clang" if clang else None,
                 "rustflags": ["-C", "link-arg=-fuse-ld=lld"],
                 "note": "Fast LLVM linker; install mold for even faster incremental links.",
             }
         return {
             "name": "system default (ld)",
             "available": False,
-            "target_cfg": 'target.\'cfg(target_os = "linux")\'',
+            "target_cfg": target_cfg,
             "linker": None,
             "rustflags": [],
             "note": "Install `mold` + `clang` (e.g. apt/pacman/brew) for 3-10x faster linking.",
@@ -189,6 +216,7 @@ def detect_best_linker(os_key: str) -> dict[str, Any]:
         }
 
     # Windows
+    target_cfg = 'target.\'cfg(target_os = "windows")\''
     host = ""
     if shutil.which("rustc"):
         _, out, _ = run_cmd_capture(["rustc", "-vV"])
@@ -198,32 +226,127 @@ def detect_best_linker(os_key: str) -> dict[str, Any]:
                 break
     is_gnu = "gnu" in host
     lld_link = shutil.which("lld-link")
+    bundled_rust_lld = _find_bundled_rust_lld()
+
+    if pref in ("default", "msvc"):
+        return {
+            "name": "MSVC link.exe (default)" if not is_gnu else "windows-gnu default",
+            "available": True,
+            "target_cfg": target_cfg,
+            "linker": None,
+            "rustflags": [],
+            "note": "Keeping platform default linker (`--linker default`); avoids PDB/debugger quirks on MSVC.",
+        }
+    if pref == "lld-link":
+        return {
+            "name": "lld-link",
+            "available": bool(lld_link),
+            "target_cfg": target_cfg,
+            "linker": "lld-link",
+            "rustflags": [],
+            "note": "Fast LLVM linker on Windows MSVC (`--linker lld-link`).",
+        }
+    if pref == "rust-lld":
+        return {
+            "name": "rust-lld",
+            "available": bool(shutil.which("rust-lld") or bundled_rust_lld),
+            "target_cfg": target_cfg,
+            "linker": "rust-lld",
+            "rustflags": [],
+            "note": "Using rust-lld explicitly (`--linker rust-lld`).",
+        }
+
     if is_gnu:
         return {
             "name": "windows-gnu default (or rust-lld)",
             "available": True,
-            "target_cfg": 'target.\'cfg(target_os = "windows")\'',
+            "target_cfg": target_cfg,
             "linker": None,
             "rustflags": [],
-            "note": "windows-gnu target: keep the GNU linker or set `linker = \"rust-lld\"` explicitly; lld-link is MSVC-only.",
+            "note": "windows-gnu target: keep the GNU linker or pass `--linker rust-lld`; lld-link is MSVC-only.",
         }
+    extras: list[str] = []
     if lld_link:
-        return {
-            "name": "lld-link",
-            "available": True,
-            "target_cfg": 'target.\'cfg(target_os = "windows")\'',
-            "linker": "lld-link",
-            "rustflags": [],
-            "note": "Fast LLVM linker on Windows (MSVC target). The Rust 1.90 rust-lld default applies only to x86_64-unknown-linux-gnu, not Windows.",
-        }
+        extras.append("lld-link on PATH")
+    if bundled_rust_lld:
+        extras.append("bundled rust-lld available")
+    extra_str = f" ({'; '.join(extras)})" if extras else ""
     return {
-        "name": "rust-lld / MSVC link.exe",
+        "name": f"MSVC link.exe{extra_str}",
         "available": True,
-        "target_cfg": 'target.\'cfg(target_os = "windows")\'',
+        "target_cfg": target_cfg,
         "linker": None,
         "rustflags": [],
-        "note": "No lld-link on PATH: install LLVM lld-link, use MSVC link.exe, or point `linker` at rustc's bundled rust-lld explicitly (rust-lld is not the Windows default).",
+        "optional_linker": "lld-link" if lld_link else None,
+        "note": (
+            "Keeping MSVC link.exe by default (full PDB/debugger compatibility; often comparable to lld-link on incremental links). "
+            "Pass `--linker lld-link` if you want to opt into LLVM lld-link."
+        ),
     }
+
+
+def _is_junction(path: Path, st: os.stat_result | None = None) -> bool:
+    """Return True if `path` is a Windows NTFS directory junction (mount point)."""
+    if sys.platform != "win32":
+        return False
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            return bool(isjunction(path))
+        except OSError:
+            return False
+    try:
+        info = st if st is not None else os.lstat(path)
+    except OSError:
+        return False
+    tag = getattr(info, "st_reparse_tag", 0)
+    mount_point = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    return bool(tag == mount_point)
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True for POSIX/Windows symlinks and Windows NTFS directory junctions."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    return _is_junction(path)
+
+
+def _read_link_target(path: Path) -> str:
+    try:
+        raw = os.readlink(path)
+    except OSError:
+        return ""
+    if sys.platform == "win32" and raw.startswith("\\\\?\\"):
+        if raw.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + raw[8:]
+        return raw[4:]
+    return raw
+
+
+def _unlink_dir_link(path: Path) -> None:
+    """Remove a directory symlink or Windows NTFS junction without deleting its target."""
+    if sys.platform == "win32":
+        try:
+            path.rmdir()
+            return
+        except OSError:
+            pass
+    path.unlink()
+
+
+def _win_long_path(path: Path) -> str:
+    raw = str(path)
+    if sys.platform != "win32" or raw.startswith("\\\\?\\") or len(raw) < 240:
+        return raw
+    resolved = str(path.resolve())
+    if resolved.startswith("\\\\?\\"):
+        return resolved
+    if resolved.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + resolved[2:]
+    return "\\\\?\\" + resolved
 
 
 def run_cmd_capture(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
@@ -234,6 +357,8 @@ def run_cmd_capture(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, 
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         return proc.returncode, proc.stdout, proc.stderr
@@ -242,11 +367,11 @@ def run_cmd_capture(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, 
 
 
 def dir_stats(path: Path) -> tuple[int, float]:
-    """Return (total_bytes, latest_mtime) for a real directory tree, never following symlinks.
+    """Return (total_bytes, latest_mtime) for a real directory tree, never following symlinks/junctions.
 
     Hardlinked regular files sharing the same (st_dev, st_ino) are counted once.
     """
-    if not path.exists() or path.is_symlink():
+    if not path.exists() or _is_link_or_junction(path):
         return 0, 0.0
     total = 0
     seen_inodes: set[tuple[int, int]] = set()
@@ -266,11 +391,18 @@ def dir_stats(path: Path) -> tuple[int, float]:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
+                    if stat.S_ISDIR(st.st_mode) and _is_junction(Path(entry.path), st):
+                        continue
                     if st.st_mtime > latest:
                         latest = st.st_mtime
                     if stat.S_ISDIR(st.st_mode):
                         stack.append(Path(entry.path))
                     elif stat.S_ISREG(st.st_mode):
+                        if sys.platform == "win32" and st.st_ino == 0:
+                            try:
+                                st = os.lstat(entry.path)
+                            except OSError:
+                                pass
                         if st.st_nlink > 1 and st.st_ino != 0:
                             inode_key = (st.st_dev, st.st_ino)
                             if inode_key in seen_inodes:
@@ -286,11 +418,11 @@ def dir_stale_scan(path: Path, stale_before: float) -> tuple[bool, int, float]:
     """Check whether a target tree is stale, short-circuiting on the first recent entry.
 
     Returns (is_stale, total_bytes, latest_mtime). Active trees return as soon as any
-    non-symlink entry (or the root itself) has mtime >= stale_before, with bytes skipped
-    (0). Stale trees are fully walked with hardlink inode deduplication so the returned
-    size aligns with disk usage.
+    non-symlink/non-junction entry (or the root itself) has mtime >= stale_before, with
+    bytes skipped (0). Stale trees are fully walked with hardlink inode deduplication so
+    the returned size aligns with disk usage.
     """
-    if not path.exists() or path.is_symlink():
+    if not path.exists() or _is_link_or_junction(path):
         return False, 0, 0.0
     try:
         root_mtime = path.stat().st_mtime
@@ -313,6 +445,8 @@ def dir_stale_scan(path: Path, stale_before: float) -> tuple[bool, int, float]:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
+                    if stat.S_ISDIR(st.st_mode) and _is_junction(Path(entry.path), st):
+                        continue
                     if st.st_mtime >= stale_before:
                         return False, 0, st.st_mtime
                     if st.st_mtime > latest:
@@ -320,6 +454,11 @@ def dir_stale_scan(path: Path, stale_before: float) -> tuple[bool, int, float]:
                     if stat.S_ISDIR(st.st_mode):
                         stack.append(Path(entry.path))
                     elif stat.S_ISREG(st.st_mode):
+                        if sys.platform == "win32" and st.st_ino == 0:
+                            try:
+                                st = os.lstat(entry.path)
+                            except OSError:
+                                pass
                         if st.st_nlink > 1 and st.st_ino != 0:
                             inode_key = (st.st_dev, st.st_ino)
                             if inode_key in seen_inodes:
@@ -443,8 +582,8 @@ def _effective_incremental(chain: list[CargoConfigSource], cwd: Path) -> tuple[s
     """Return (value, source). value is '' when Cargo's dev default (implicit incremental) applies.
 
     Precedence mirrors Cargo: env CARGO_INCREMENTAL -> config [env] CARGO_INCREMENTAL ->
-    explicit Cargo.toml [profile.dev].incremental -> config-chain [profile.dev].incremental
-    (config profiles act as defaults that Cargo.toml can override) -> implicit dev default.
+    config [build].incremental -> explicit Cargo.toml [profile.dev].incremental ->
+    config-chain [profile.dev].incremental -> implicit dev default.
     """
     if "CARGO_INCREMENTAL" in os.environ:
         return os.environ["CARGO_INCREMENTAL"].strip(), "env CARGO_INCREMENTAL"
@@ -455,6 +594,10 @@ def _effective_incremental(chain: list[CargoConfigSource], cwd: Path) -> tuple[s
             if isinstance(raw, dict):
                 raw = raw.get("value", "")
             return str(raw).strip(), f"{src.path} [env]"
+    for src in chain:
+        build = src.data.get("build")
+        if isinstance(build, dict) and isinstance(build.get("incremental"), bool):
+            return ("1" if build["incremental"] else "0"), f"{src.path} [build].incremental"
     manifest = cwd / "Cargo.toml"
     if manifest.is_file():
         m = _load_toml(manifest)
@@ -470,6 +613,33 @@ def _effective_incremental(chain: list[CargoConfigSource], cwd: Path) -> tuple[s
         if isinstance(inc, bool):
             return ("1" if inc else "0"), f"{src.path} [profile.dev].incremental"
     return "", "default (cargo dev default: implicit incremental)"
+
+
+def _effective_crates_mirror(chain: list[CargoConfigSource]) -> tuple[str, str, str] | None:
+    """Return (source_name, registry_url, config_path) if crates-io is replaced by an HTTP/HTTPS mirror."""
+    replace_with = ""
+    replace_src = ""
+    for src in chain:
+        source_tbl = src.data.get("source")
+        if not isinstance(source_tbl, dict):
+            continue
+        cio = source_tbl.get("crates-io")
+        if isinstance(cio, dict) and isinstance(cio.get("replace-with"), str) and cio["replace-with"].strip():
+            replace_with = cio["replace-with"].strip()
+            replace_src = str(src.path)
+            break
+    if not replace_with:
+        return None
+    for src in chain:
+        source_tbl = src.data.get("source")
+        if not isinstance(source_tbl, dict):
+            continue
+        mirror_tbl = source_tbl.get(replace_with)
+        if isinstance(mirror_tbl, dict) and isinstance(mirror_tbl.get("registry"), str):
+            raw_url = mirror_tbl["registry"].strip()
+            if raw_url:
+                return replace_with, raw_url, str(src.path or replace_src)
+    return None
 
 
 def _effective_target_dir(chain: list[CargoConfigSource]) -> tuple[str, str]:
@@ -624,27 +794,36 @@ def _discover_cargo_root(cwd: Path, repo_root: Path | None = None) -> Path:
 def _worktree_target_path(wt_path: Path, cargo_rel: Path) -> Path:
     if cargo_rel != Path("."):
         candidate = wt_path / cargo_rel / "target"
-        if candidate.is_symlink() or candidate.exists():
+        if _is_link_or_junction(candidate) or candidate.exists():
             return candidate
         fallback = wt_path / "target"
-        if fallback.is_symlink() or fallback.exists():
+        if _is_link_or_junction(fallback) or fallback.exists():
             return fallback
         return candidate
     return wt_path / "target"
 
 
 def _inspect_target_path(t_dir: Path) -> dict[str, Any]:
-    """Inspect a `target/` path without letting `exists()` hide broken symlinks."""
-    if t_dir.is_symlink():
-        try:
-            raw_link = os.readlink(t_dir)
-        except OSError:
-            raw_link = ""
-        resolved = t_dir.resolve(strict=False)
+    """Inspect a `target/` path without letting `exists()` hide broken symlinks or Windows junctions."""
+    is_sym = False
+    try:
+        is_sym = t_dir.is_symlink()
+    except OSError:
+        is_sym = False
+    is_junc = False if is_sym else _is_junction(t_dir)
+    if is_sym or is_junc:
+        raw_link = _read_link_target(t_dir)
+        if raw_link:
+            raw_path = Path(raw_link)
+            resolved = raw_path.resolve(strict=False) if raw_path.is_absolute() else (t_dir.parent / raw_path).resolve(strict=False)
+        else:
+            resolved = t_dir.resolve(strict=False)
         exists = t_dir.exists()
         return {
             "present": True,
             "is_symlink": True,
+            "is_junction": is_junc,
+            "link_kind": "junction" if is_junc else "symlink",
             "broken": not exists,
             "resolved": resolved,
             "raw_link": raw_link,
@@ -653,6 +832,8 @@ def _inspect_target_path(t_dir: Path) -> dict[str, Any]:
         return {
             "present": True,
             "is_symlink": False,
+            "is_junction": False,
+            "link_kind": None,
             "broken": False,
             "resolved": t_dir.resolve(),
             "raw_link": "",
@@ -660,6 +841,8 @@ def _inspect_target_path(t_dir: Path) -> dict[str, Any]:
     return {
         "present": False,
         "is_symlink": False,
+        "is_junction": False,
+        "link_kind": None,
         "broken": False,
         "resolved": None,
         "raw_link": "",
@@ -674,7 +857,15 @@ def _user_config_path() -> Path | None:
         return Path(raw).expanduser()
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
-    return base / "cargoy" / "config.toml"
+    primary = base / "cargoy" / "config.toml"
+    if primary.is_file() or sys.platform != "win32":
+        return primary
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        win_fallback = Path(appdata) / "cargoy" / "config.toml"
+        if win_fallback.is_file():
+            return win_fallback
+    return primary
 
 
 def _load_user_config() -> dict[str, Any]:
@@ -739,19 +930,22 @@ def _is_under_allowed_roots(path: Path, allowed_roots: list[Path]) -> bool:
     return any(path.is_relative_to(root) and path != root for root in allowed_roots)
 
 
-def _probe_sccache_stats(sccache_bin: str, timeout: float = 2.0) -> dict[str, Any]:
+def _probe_sccache_stats(sccache_bin: str, timeout: float | None = None) -> dict[str, Any]:
     """Query `sccache --show-stats --stats-format json` with a bounded timeout."""
+    effective_timeout = timeout if timeout is not None else (4.0 if sys.platform == "win32" else 2.0)
     try:
         proc = subprocess.run(
             [sccache_bin, "--show-stats", "--stats-format", "json"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
-            timeout=timeout,
+            timeout=effective_timeout,
         )
     except subprocess.TimeoutExpired:
-        return {"ok": False, "timeout": True, "error": f"timed out after {timeout:.0f}s"}
+        return {"ok": False, "timeout": True, "error": f"timed out after {effective_timeout:g}s"}
     except OSError as exc:
         return {"ok": False, "timeout": False, "error": str(exc)}
 
@@ -797,15 +991,32 @@ def _probe_sccache_stats(sccache_bin: str, timeout: float = 2.0) -> dict[str, An
             }
         )
 
+    raw_not_cached = stats.get("not_cached")
+    not_cached: dict[str, int] = {}
+    if isinstance(raw_not_cached, dict):
+        for k, v in raw_not_cached.items():
+            if isinstance(v, int) and v > 0:
+                not_cached[str(k)] = v
+
+    raw_basedirs = payload.get("basedirs")
+    basedirs = [str(b) for b in raw_basedirs] if isinstance(raw_basedirs, list) else []
+
     cache_size = payload.get("cache_size")
     max_cache_size = payload.get("max_cache_size")
+    version = str(payload.get("version") or "")
     return {
         "ok": True,
+        "version": version,
         "location": str(payload.get("cache_location") or "unknown"),
         "cache_size": cache_size if isinstance(cache_size, int) else None,
         "max_cache_size": max_cache_size if isinstance(max_cache_size, int) else None,
         "hits": _sum_counts(stats.get("cache_hits")),
         "misses": _sum_counts(stats.get("cache_misses")),
+        "direct_hits": _sum_counts(stats.get("direct_cache_hits")),
+        "direct_misses": _sum_counts(stats.get("direct_cache_misses")),
+        "non_cacheable_compilations": int(stats.get("non_cacheable_compilations") or 0),
+        "not_cached": not_cached,
+        "basedirs": basedirs,
         "timeouts": int(stats.get("cache_timeouts") or 0),
         "read_errors": int(stats.get("cache_read_errors") or 0),
         "write_errors": int(stats.get("cache_write_errors") or 0),
@@ -857,12 +1068,12 @@ def _extract_local_disk_cache_path(levels: list[dict[str, Any]], fallback_locati
 
 
 def _detect_tool_shim(bin_path: str | None) -> str | None:
-    """Return shim manager name (e.g. `mise`, `asdf`, `vfox`) if bin_path resolves through a shim."""
+    """Return shim manager name (e.g. `mise`, `asdf`, `vfox`, `scoop`) if bin_path resolves through a shim."""
     if not bin_path:
         return None
     p = Path(bin_path)
-    managers = ("mise", "asdf", "rtx", "vfox")
-    parts_low = [part.lower() for part in p.parts]
+    managers = ("mise", "asdf", "rtx", "vfox", "scoop")
+    parts_low = [part.lower() for part in re.split(r"[/\\]+", bin_path) if part]
     if "shims" in parts_low:
         idx = parts_low.index("shims")
         for part in reversed(parts_low[:idx]):
@@ -880,6 +1091,90 @@ def _detect_tool_shim(bin_path: str | None) -> str | None:
     return None
 
 
+def _windows_volume_fs(path: Path) -> str | None:
+    """Return Windows filesystem name (e.g. 'NTFS', 'ReFS') for `path`'s drive."""
+    if sys.platform != "win32":
+        return None
+    try:
+        anchor = path.resolve().anchor
+        if not anchor:
+            return None
+        fs_buf = ctypes.create_unicode_buffer(256)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(  # type: ignore[attr-defined]
+            ctypes.c_wchar_p(anchor),
+            None,
+            0,
+            None,
+            None,
+            None,
+            fs_buf,
+            len(fs_buf),
+        )
+        return fs_buf.value if ok and fs_buf.value else None
+    except Exception:
+        return None
+
+
+def _windows_long_paths_enabled() -> bool | None:
+    """Read Windows HKLM LongPathsEnabled registry flag (read-only, no admin required)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\FileSystem",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
+            return bool(val)
+    except OSError:
+        return None
+
+
+def _check_rustup_default_toolchain() -> tuple[str, Path] | None:
+    """Return (default_toolchain, settings_path) if rustup's configured default is not installed."""
+    rustup_home = Path(os.environ.get("RUSTUP_HOME") or (Path.home() / ".rustup"))
+    settings_path = rustup_home / "settings.toml"
+    if not settings_path.is_file():
+        return None
+    data = _load_toml(settings_path)
+    default_tc = data.get("default_toolchain")
+    if not isinstance(default_tc, str) or not default_tc.strip():
+        return None
+    default_tc = default_tc.strip()
+    tc_dir = rustup_home / "toolchains" / default_tc
+    if tc_dir.is_dir():
+        return None
+    return default_tc, settings_path
+
+
+def _sccache_s3_credentials_missing(location: str, levels: list[dict[str, Any]] | None = None) -> bool:
+    """Return True if sccache targets S3 without any obvious AWS credentials configured."""
+    loc_low = location.lower()
+    level_has_s3 = any(
+        "s3" in str(lv.get("name") or "").lower() or "s3" in str(lv.get("location") or "").lower()
+        for lv in (levels or [])
+    )
+    uses_s3 = loc_low.startswith("s3") or level_has_s3
+    if not uses_s3:
+        return False
+    no_creds = os.environ.get("SCCACHE_S3_NO_CREDENTIALS", "").strip().lower()
+    if no_creds in ("1", "true", "yes"):
+        return False
+    cred_envs = (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_PROFILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    )
+    if any(os.environ.get(k, "").strip() for k in cred_envs):
+        return False
+    if (Path.home() / ".aws" / "credentials").is_file():
+        return False
+    return True
+
+
 def _is_full_or_unset_debug(val: Any) -> bool:
     """Return True if a Cargo profile `debug` value is unset or full debug info."""
     if val is None:
@@ -894,13 +1189,17 @@ def _is_full_or_unset_debug(val: Any) -> bool:
 
 
 def _audit_dev_profile(
-    cargo_root: Path, uses_sccache: bool, chain: list[CargoConfigSource] | None = None
+    cargo_root: Path,
+    uses_sccache: bool,
+    chain: list[CargoConfigSource] | None = None,
+    *,
+    inc_on: bool = False,
 ) -> list[tuple[str, str]]:
     """Audit stale `target/debug/incremental` under sccache and unoptimized `[profile.dev]` defaults."""
     notes: list[tuple[str, str]] = []
-    if uses_sccache:
+    if uses_sccache and not inc_on:
         inc_dir = cargo_root / "target" / "debug" / "incremental"
-        if inc_dir.is_dir() and not inc_dir.is_symlink():
+        if inc_dir.is_dir() and not _is_link_or_junction(inc_dir):
             has_entries = False
             try:
                 with os.scandir(inc_dir) as it:
@@ -996,6 +1295,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     rustc = shutil.which("rustc")
     cargo = shutil.which("cargo")
+    rustup = shutil.which("rustup")
     nextest = shutil.which("cargo-nextest")
     sccache = shutil.which("sccache")
 
@@ -1018,6 +1318,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ws_wrapper, ws_wrapper_src = _effective_workspace_wrapper(chain)
     inc_val, inc_src = _effective_incremental(chain, cargo_root)
     target_dir, target_src = _effective_target_dir(chain)
+    mirror_info = _effective_crates_mirror(chain)
 
     def _fmt_src(src: str) -> str:
         head = src.split(" ")[0]
@@ -1050,6 +1351,64 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     advisories: list[tuple[str, str]] = []
     size_cache: dict[Path, int] = {}
 
+    mirror_json: dict[str, Any] | None = None
+    if mirror_info is not None:
+        m_name, m_url, m_src = mirror_info
+        probe_url = m_url[len("sparse+") :] if m_url.startswith("sparse+") else m_url
+        net_offline = os.environ.get("CARGO_NET_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+        m_reachable: bool | None = None
+        m_err = ""
+        if probe_url.startswith(("http://", "https://")) and not net_offline:
+            m_reachable, m_err = _probe_endpoint_tcp(probe_url)
+        status_note = ""
+        if net_offline:
+            status_note = " [offline mode]"
+        elif m_reachable is True:
+            status_note = " [reachable]"
+        elif m_reachable is False:
+            status_note = f" [unreachable: {m_err}]"
+            advisories.append(
+                (
+                    "crates-mirror",
+                    f"configured crates.io mirror `{m_name}` ({m_url}) is unreachable ({m_err}); "
+                    "pass `CARGO_NET_OFFLINE=true` to build from local cache.",
+                )
+            )
+        _say(f"  mirror     : {m_name} ({m_url}){status_note} <- {_fmt_src(m_src)}")
+        mirror_json = {
+            "name": m_name,
+            "registry": m_url,
+            "source": _fmt_src(m_src),
+            "reachable": m_reachable,
+        }
+
+    win_json: dict[str, Any] | None = None
+    if os_key == "windows":
+        fs_name = _windows_volume_fs(cargo_root)
+        long_paths = _windows_long_paths_enabled()
+        if fs_name:
+            if fs_name.upper() == "REFS":
+                _say(f"  fs         : {fs_name} (Dev Drive capable)")
+            else:
+                _say(
+                    f"  fs         : {fs_name} (tip: a ReFS Dev Drive or Defender exclusions for target/ & CARGO_HOME cut build I/O)"
+                )
+        if long_paths is not None:
+            _say(f"  long-paths : {'enabled' if long_paths else 'disabled (HKLM LongPathsEnabled=0)'}")
+            if not long_paths and len(str(cargo_root)) >= 120:
+                advisories.append(
+                    (
+                        "windows-long-paths",
+                        "Windows LongPathsEnabled is 0 and this workspace path is deep; enable LongPathsEnabled=1 "
+                        "to prevent MAX_PATH (260-char) build/gc failures.",
+                    )
+                )
+        win_json = {
+            "filesystem": fs_name,
+            "dev_drive_capable": bool(fs_name and fs_name.upper() == "REFS"),
+            "long_paths_enabled": long_paths,
+        }
+
     def _cached_size(path: Path) -> int:
         if path not in size_cache:
             size_cache[path] = dir_stats(path)[0]
@@ -1059,10 +1418,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     cur_target_info = _inspect_target_path(cur_target)
     cur_target_size: int | None = None
     if cur_target_info["is_symlink"]:
+        link_word = cur_target_info.get("link_kind") or "symlink"
         if cur_target_info["broken"]:
-            _say(f"  target     : BROKEN symlink -> {cur_target_info['resolved']}")
+            _say(f"  target     : BROKEN {link_word} -> {cur_target_info['resolved']}")
             conflicts.append(
-                f"BROKEN TARGET SYMLINK: {_disp_path(cur_target, cwd)} -> `{cur_target_info['resolved']}` "
+                f"BROKEN TARGET SYMLINK: {_disp_path(cur_target, cwd)} ({link_word}) -> `{cur_target_info['resolved']}` "
                 "does not exist; external volume may be unmounted or target dir deleted."
             )
         else:
@@ -1071,7 +1431,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 sz_suffix = f" ({fmt_bytes(cur_target_size)})"
             else:
                 sz_suffix = ""
-            _say(f"  target     : symlink -> {cur_target_info['resolved']}{sz_suffix}")
+            _say(f"  target     : {link_word} -> {cur_target_info['resolved']}{sz_suffix}")
 
     wrapper_entries: list[tuple[str, str, str]] = []
     if wrapper:
@@ -1089,9 +1449,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     uses_sccache = bool(sccache_wrappers)
     inc_on = inc_val in ("1", "true")
     inc_off = inc_val in ("0", "false")
+    inc_from_env = inc_src == "env CARGO_INCREMENTAL" or inc_src.endswith("[env]")
 
     missing_reported: set[str] = set()
     active_sccache_bin: str | None = None
+    hybrid_noted = False
     for w, w_src, kind in sccache_wrappers:
         resolved_bin = _resolve_wrapper_path(w)
         if not resolved_bin:
@@ -1104,21 +1466,33 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         elif active_sccache_bin is None:
             active_sccache_bin = resolved_bin
         if inc_on:
-            if w_src.startswith("env "):
-                hint = (
-                    f"{kind} comes from the environment and overrides project config: "
-                    "unset it in the shell or use the `multi-worktree` profile (CARGO_INCREMENTAL=0)."
+            if inc_from_env:
+                if w_src.startswith("env "):
+                    hint = (
+                        f"{kind} comes from the environment and overrides project config: "
+                        "unset it in the shell or use the `multi-worktree` profile (CARGO_INCREMENTAL=0)."
+                    )
+                else:
+                    hint = (
+                        "Fix: run `cargoy init --profile local-fast --write` (writes [build] rustc-wrapper = \"\" to "
+                        "neutralize an inherited wrapper), or use `multi-worktree` (CARGO_INCREMENTAL=0)."
+                    )
+                conflicts.append(
+                    f"CONFLICT: sccache wrapper `{w}` ({kind}, {_fmt_src(w_src)}) with incremental enabled "
+                    f"(value {inc_val} from {_fmt_src(inc_src)}). sccache refuses incremental builds "
+                    f"(exit 101, zero compiler diagnostics). {hint}"
                 )
-            else:
-                hint = (
-                    "Fix: run `cargoy init --profile local-fast --write` (writes [build] rustc-wrapper = \"\" to "
-                    "neutralize an inherited wrapper), or use `multi-worktree` (CARGO_INCREMENTAL=0)."
+            elif not hybrid_noted:
+                hybrid_noted = True
+                advisories.append(
+                    (
+                        "sccache-hybrid-incremental",
+                        f"sccache (`{w}`) is paired with `{_fmt_src(inc_src)} = true` (hybrid mode: "
+                        "dependency crates are cached by sccache while workspace crates compile incrementally via rustc). "
+                        "Older sccache versions may reject incremental flags; set `CARGO_INCREMENTAL=0` (or use `multi-worktree`) "
+                        "if you also want workspace crates cached across worktrees.",
+                    )
                 )
-            conflicts.append(
-                f"CONFLICT: sccache wrapper `{w}` ({kind}, {_fmt_src(w_src)}) with incremental enabled "
-                f"(value {inc_val} from {_fmt_src(inc_src)}). sccache refuses incremental builds "
-                f"(exit 101, zero compiler diagnostics). {hint}"
-            )
 
     sccache_json: dict[str, Any] | None = None
     if uses_sccache and active_sccache_bin:
@@ -1138,7 +1512,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             used_bytes = probe.get("cache_size")
             if used_bytes is None:
                 local_disk_dir = _extract_local_disk_cache_path(levels, probe.get("location", ""))
-                if local_disk_dir is not None and local_disk_dir.is_dir() and not local_disk_dir.is_symlink():
+                if local_disk_dir is not None and local_disk_dir.is_dir() and not _is_link_or_junction(local_disk_dir):
                     used_bytes = _cached_size(local_disk_dir)
             cap_str = ""
             if used_bytes is not None and max_sz and max_sz > 0:
@@ -1155,7 +1529,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     )
             elif max_sz and max_sz > 0:
                 cap_str = f" | max={fmt_bytes(max_sz)}"
-            _say(f"  sccache-cfg: {probe['location']}{levels_str} | hits={hits}/{total} ({rate}){cap_str}")
+            non_cacheable = int(probe.get("non_cacheable_compilations") or 0)
+            not_cached = probe.get("not_cached") if isinstance(probe.get("not_cached"), dict) else {}
+            nc_str = ""
+            if non_cacheable > 0:
+                top_reasons = sorted(not_cached.items(), key=lambda kv: -kv[1])[:3]
+                reason_str = (
+                    " (" + ", ".join(f"{k}: {v}" for k, v in top_reasons) + ")" if top_reasons else ""
+                )
+                nc_str = f" | non-cacheable={non_cacheable}{reason_str}"
+            ver_str = f" (v{probe['version']})" if probe.get("version") else ""
+            _say(f"  sccache-cfg: {probe['location']}{ver_str}{levels_str} | hits={hits}/{total} ({rate}){cap_str}{nc_str}")
             issues: list[str] = []
             for label, key in (
                 ("timeouts", "timeouts"),
@@ -1177,8 +1561,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                         "backend (e.g. `SCCACHE_ENDPOINT`).",
                     )
                 )
+            if _sccache_s3_credentials_missing(probe["location"], levels):
+                advisories.append(
+                    (
+                        "sccache-credentials",
+                        "sccache targets an S3 backend but no AWS credentials were detected "
+                        "(AWS_ACCESS_KEY_ID / AWS_PROFILE / ~/.aws/credentials; set `SCCACHE_S3_NO_CREDENTIALS=true` if public/anonymous).",
+                    )
+                )
             sccache_json = {
                 "bin": active_sccache_bin,
+                "version": probe.get("version") or None,
                 "location": probe["location"],
                 "hits": hits,
                 "misses": misses,
@@ -1186,6 +1579,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "hit_rate_pct": hit_rate,
                 "cache_size_bytes": used_bytes,
                 "max_cache_size_bytes": max_sz,
+                "non_cacheable_compilations": non_cacheable,
+                "not_cached": not_cached,
+                "basedirs": probe.get("basedirs") or [],
                 "timeouts": int(probe.get("timeouts") or 0),
                 "read_errors": int(probe.get("read_errors") or 0),
                 "write_errors": int(probe.get("write_errors") or 0),
@@ -1219,20 +1615,51 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 )
 
     shims: list[str] = []
-    for tool_name, tool_path in (("rustc", rustc), ("cargo", cargo), ("cargo-nextest", nextest)):
+    shim_candidates: list[tuple[str, str | None]] = [
+        ("rustc", rustc),
+        ("cargo", cargo),
+        ("cargo-nextest", nextest),
+    ]
+    if uses_sccache and active_sccache_bin:
+        shim_candidates.append(("sccache", active_sccache_bin))
+    has_scoop_sccache = False
+    for tool_name, tool_path in shim_candidates:
         shim_mgr = _detect_tool_shim(tool_path)
         if shim_mgr:
             shims.append(f"{tool_name} ({shim_mgr}: {tool_path})")
+            if tool_name == "sccache" and shim_mgr == "scoop":
+                has_scoop_sccache = True
     if shims:
+        if os_key == "windows":
+            path_hint = (
+                "put `%USERPROFILE%\\.cargo\\bin` (and `scoop\\apps\\sccache\\current` ahead of `scoop\\shims`) "
+                "ahead of shims in PATH to avoid per-crate CreateProcess overhead"
+                if has_scoop_sccache
+                else "put `%USERPROFILE%\\.cargo\\bin` ahead of shims in PATH if unwanted"
+            )
+        else:
+            path_hint = "put `$CARGO_HOME/bin` ahead of shims in PATH if unwanted"
         advisories.append(
             (
                 "shim",
                 "Toolchain binary resolves through a version-manager shim (" + ", ".join(shims) + "), "
-                "adding per-invocation shim startup overhead; put `$CARGO_HOME/bin` ahead of shims in PATH if unwanted.",
+                f"adding per-invocation shim startup overhead; {path_hint}.",
             )
         )
 
-    advisories.extend(_audit_dev_profile(cargo_root, uses_sccache, chain=chain))
+    if rustup:
+        missing_default = _check_rustup_default_toolchain()
+        if missing_default is not None:
+            tc_name, tc_settings = missing_default
+            advisories.append(
+                (
+                    "rustup-default",
+                    f"rustup default toolchain `{tc_name}` ({_fmt_src(str(tc_settings))}) is not installed; "
+                    "invoking `~/.cargo/bin` tools directly will attempt to download it. Run `rustup default stable` to sync.",
+                )
+            )
+
+    advisories.extend(_audit_dev_profile(cargo_root, uses_sccache, chain=chain, inc_on=inc_on))
 
     guide_root = cur_wt_root or cwd
     drifted = _guide_drift_files(guide_root, cwd)
@@ -1358,10 +1785,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "path": str(cur_target),
                 "present": bool(cur_target_info["present"]),
                 "is_symlink": bool(cur_target_info["is_symlink"]),
+                "is_junction": bool(cur_target_info.get("is_junction", False)),
                 "broken": bool(cur_target_info["broken"]),
                 "resolved": str(cur_target_info["resolved"]) if cur_target_info["resolved"] is not None else None,
                 "size_bytes": cur_target_size,
             },
+            "mirror": mirror_json,
+            "windows": win_json,
             "sccache": sccache_json,
             "worktrees": wt_records,
             "conflicts": conflicts,
@@ -1389,8 +1819,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def generate_config_toml(profile: str, os_key: str) -> str:
-    linker = detect_best_linker(os_key)
+def generate_config_toml(profile: str, os_key: str, preferred_linker: str | None = None) -> str:
+    linker = detect_best_linker(os_key, preferred_linker=preferred_linker)
     lines: list[str] = [
         f"# Generated by cargoy v{VERSION} (profile: {profile}, platform: {os_key})",
         "# Safe defaults: avoids sccache+incremental conflict and hardcoding Linux-only linkers.",
@@ -1440,6 +1870,9 @@ def generate_config_toml(profile: str, os_key: str) -> str:
         lines.append("")
     else:
         lines.append(f"# Linker: {linker['name']} — {linker['note']}")
+        if linker.get("optional_linker"):
+            lines.append(f"# [{linker['target_cfg']}]")
+            lines.append(f'# linker = "{linker["optional_linker"]}"')
         lines.append("")
 
     # Fast dev profile hints (Cargo.toml / config.toml compatible profile overrides)
@@ -1483,7 +1916,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     os_key, _ = detect_platform()
     if args.os:
         os_key = args.os
-    content = generate_config_toml(args.profile, os_key)
+    preferred_linker = getattr(args, "linker", None)
+    content = generate_config_toml(args.profile, os_key, preferred_linker=preferred_linker)
 
     if args.profile == "multi-worktree" and not shutil.which("sccache"):
         print(
@@ -2212,11 +2646,37 @@ def _summarize_nextest_output(stderr_text: str, max_lines: int = 30) -> list[str
     return out + kept_summary
 
 
-def _stop_process(proc: subprocess.Popen[str]) -> None:
+def _stop_process(proc: subprocess.Popen[str], *, force: bool = False) -> None:
+    """Terminate the spawned cargo/shim process AND all descendant rustc/linker processes."""
     if proc.poll() is not None:
         return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=3.0,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if proc.poll() is None:
+            try:
+                proc.kill() if force else proc.terminate()
+            except OSError:
+                pass
+        return
+
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
     try:
-        proc.terminate()
+        proc.kill() if force else proc.terminate()
     except OSError:
         return
 
@@ -2225,14 +2685,20 @@ def _run_cargo_streaming(
     cmd: list[str], timeout: float | None = None, cwd: Path | None = None
 ) -> dict[str, Any]:
     """Run Cargo with line-by-line stdout capture so partial diagnostics survive timeout/interrupt."""
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd) if cwd else None,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     stdout_lines: list[str] = []
     stderr_chunks: list[str] = []
     timed_out = False
@@ -2297,10 +2763,7 @@ def _run_cargo_streaming(
             try:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                _stop_process(proc, force=True)
                 try:
                     proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
@@ -2530,7 +2993,7 @@ def _scan_stale_build_hashes(
     and ignores legacy `<crate>-<16hex>` directories as well as symlinks.
     Returns list of (profile_name, crate_name, hash_dir, size_bytes, age_days).
     """
-    if not target_dir.is_dir() or target_dir.is_symlink():
+    if not target_dir.is_dir() or _is_link_or_junction(target_dir):
         return []
     now = time.time()
     results: list[tuple[str, str, Path, int, float]] = []
@@ -2547,8 +3010,11 @@ def _scan_stale_build_hashes(
                 continue
         except OSError:
             continue
-        build_dir = Path(prof_entry.path) / "build"
-        if not build_dir.is_dir() or build_dir.is_symlink():
+        prof_path = Path(prof_entry.path)
+        if _is_junction(prof_path):
+            continue
+        build_dir = prof_path / "build"
+        if not build_dir.is_dir() or _is_link_or_junction(build_dir):
             continue
         try:
             crate_entries = list(os.scandir(build_dir))
@@ -2557,6 +3023,8 @@ def _scan_stale_build_hashes(
         for crate_entry in crate_entries:
             try:
                 if crate_entry.is_symlink() or not crate_entry.is_dir(follow_symlinks=False):
+                    continue
+                if _is_junction(Path(crate_entry.path)):
                     continue
                 sub_entries = list(os.scandir(crate_entry.path))
             except OSError:
@@ -2572,10 +3040,12 @@ def _scan_stale_build_hashes(
                 except OSError:
                     continue
                 h_path = Path(h_entry.path)
+                if _is_junction(h_path):
+                    continue
                 fp_dir = h_path / "fingerprint"
                 out_dir = h_path / "out"
-                has_fp = fp_dir.is_dir() and not fp_dir.is_symlink()
-                has_out = out_dir.is_dir() and not out_dir.is_symlink()
+                has_fp = fp_dir.is_dir() and not _is_link_or_junction(fp_dir)
+                has_out = out_dir.is_dir() and not _is_link_or_junction(out_dir)
                 if has_fp or has_out:
                     hash_dirs.append(h_path)
 
@@ -2607,7 +3077,7 @@ def _scan_stale_build_hashes(
 
 def _scan_stale_incremental_dirs(target_dir: Path) -> list[tuple[str, Path, int]]:
     """Find non-empty `target/<profile>/incremental/` directories (unused when sccache is active)."""
-    if not target_dir.is_dir() or target_dir.is_symlink():
+    if not target_dir.is_dir() or _is_link_or_junction(target_dir):
         return []
     results: list[tuple[str, Path, int]] = []
     try:
@@ -2622,8 +3092,11 @@ def _scan_stale_incremental_dirs(target_dir: Path) -> list[tuple[str, Path, int]
                 continue
         except OSError:
             continue
-        inc_dir = Path(prof_entry.path) / "incremental"
-        if not inc_dir.is_dir() or inc_dir.is_symlink():
+        prof_path = Path(prof_entry.path)
+        if _is_junction(prof_path):
+            continue
+        inc_dir = prof_path / "incremental"
+        if not inc_dir.is_dir() or _is_link_or_junction(inc_dir):
             continue
         try:
             with os.scandir(inc_dir) as it:
@@ -2768,7 +3241,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
                     bool(allowed_roots)
                     and resolved is not None
                     and resolved.is_dir()
-                    and not resolved.is_symlink()
+                    and not _is_link_or_junction(resolved)
                     and _is_under_allowed_roots(resolved, allowed_roots)
                 )
                 if not allowed:
@@ -3069,11 +3542,25 @@ def cmd_gc(args: argparse.Namespace) -> int:
     reclaimed = 0
     failed = 0
 
-    def _delete_tree(path: Path, label: str) -> bool:
+    def _on_rm_error(func: Any, rm_path: str, _exc: Any) -> None:
         try:
-            shutil.rmtree(path)
+            os.chmod(rm_path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            raise
+        func(rm_path)
+
+    def _delete_tree(path: Path, label: str) -> bool:
+        rm_target = _win_long_path(path)
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(rm_target, onexc=_on_rm_error)
+            else:
+                shutil.rmtree(rm_target, onerror=_on_rm_error)
         except OSError as exc:
-            _say(f"  FAILED  {label}: {exc}")
+            lock_hint = ""
+            if sys.platform == "win32" and getattr(exc, "winerror", None) in (5, 32):
+                lock_hint = " (file in use — close rust-analyzer / IDE / running build or check antivirus)"
+            _say(f"  FAILED  {label}: {exc}{lock_hint}")
             return False
         if path.exists():
             _say(f"  FAILED  {label}: still exists after removal")
@@ -3082,25 +3569,25 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     for link_or_dir, delete_path, is_symlink, branch, sz, _ in candidates:
         if is_symlink:
-            if delete_path.is_symlink() or not _is_under_allowed_roots(delete_path, allowed_roots):
+            if _is_link_or_junction(delete_path) or not _is_under_allowed_roots(delete_path, allowed_roots):
                 _say(f"  skipped {link_or_dir} -> {delete_path} ({branch}): outside allowlist or became a symlink")
                 failed += 1
                 continue
             if not _delete_tree(delete_path, f"{delete_path} ({branch})"):
                 failed += 1
                 continue
-            if link_or_dir.is_symlink():
+            if _is_link_or_junction(link_or_dir):
                 try:
-                    link_or_dir.unlink()
+                    _unlink_dir_link(link_or_dir)
                 except OSError as exc:
-                    _say(f"  WARN    {link_or_dir} ({branch}): target deleted but failed to unlink symlink: {exc}")
+                    _say(f"  WARN    {link_or_dir} ({branch}): target deleted but failed to unlink link: {exc}")
                     failed += 1
                     continue
             reclaimed += sz
             _say(f"  removed {delete_path} (unlinked {link_or_dir}, {branch}, {fmt_bytes(sz)})")
             continue
 
-        if link_or_dir.is_symlink():
+        if _is_link_or_junction(link_or_dir):
             _say(f"  skipped {link_or_dir} ({branch}): became a symlink")
             failed += 1
             continue
@@ -3112,7 +3599,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     removed_hashes = 0
     for _, _, _, _, h_path, sz, _ in hash_candidates:
-        if h_path.is_symlink():
+        if _is_link_or_junction(h_path):
             _say(f"  skipped {h_path}: became a symlink")
             failed += 1
             continue
@@ -3126,7 +3613,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     removed_inc = 0
     for _, _, inc_dir, sz in inc_candidates:
-        if inc_dir.is_symlink():
+        if _is_link_or_junction(inc_dir):
             _say(f"  skipped {inc_dir}: became a symlink")
             failed += 1
             continue
@@ -3198,6 +3685,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="local-fast (incremental ON + fast linker + wrapper neutralized) or multi-worktree (sccache + incremental OFF).",
     )
     p_init.add_argument("--os", choices=["linux", "macos", "windows"], default=None, help="Override detected OS.")
+    p_init.add_argument(
+        "--linker",
+        choices=["auto", "default", "msvc", "lld-link", "rust-lld", "mold", "lld"],
+        default="auto",
+        help="Linker preset override (default: auto; Windows MSVC keeps link.exe by default unless lld-link/rust-lld is passed).",
+    )
     p_init.add_argument("--dir", default=".", help="Project directory (default: .)")
     p_init.add_argument("--write", action="store_true", help="Write .cargo/config.toml (default is dry-run preview).")
     p_init.add_argument(
@@ -3312,7 +3805,21 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _configure_stdio() -> None:
+    """Prevent UnicodeEncodeError on non-UTF-8 Windows consoles (e.g. GBK/CP936)."""
+    if sys.platform != "win32":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
     parser = build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args, extras = parser.parse_known_args(raw_argv)

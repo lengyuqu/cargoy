@@ -6,7 +6,7 @@
 
 Cargo 本身非常擅长构建 Rust，而 `cargoy` 专注补上它缺失的那一层：**可解释性**、**安全默认配置** 与 **worktree 磁盘治理**——不替代 Cargo、不重写 `rustc`、也不常驻构建守护进程。
 
-> 状态：**早期 MVP（0.6.0）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）单二进制分发已在计划中。
+> 状态：**早期 MVP（0.6.1）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）单二进制分发已在计划中。
 
 ## 为什么需要它（`cargo why?`）
 
@@ -32,7 +32,7 @@ Cargo 本身非常擅长构建 Rust，而 `cargoy` 专注补上它缺失的那�
 - `PATH` 中有 `cargo` / `rustc`
 - 可选：`git`（worktree 检测、`--merged` 与 `gc`）、`sccache`（`multi-worktree` 预设）、`cargo-nextest`（`cargoy nextest`）
 
-已在 macOS（arm64）+ Rust 1.100.1 上验证；CI 在 Ubuntu、macOS、Windows 上运行单测与 CLI 端到端测试。Windows 链接器预设生成尚未在真实 MSVC 工具链上验证。
+已在 macOS（arm64）与 Windows（x86_64 MSVC）+ Rust 1.100.1 上验证；CI 在 Ubuntu、macOS、Windows 上运行单测与 CLI 端到端测试。
 
 ## 安装
 
@@ -78,13 +78,13 @@ cargoy gc --merged                         # 预演清理过期及已合并且�
 | `cargoy test ...` | 运行 `cargo test`，末尾追加精简的 libtest 摘要（失败项 + `test result:` 行） |
 | `cargoy test --no-run` | 仅编译测试 |
 | `cargoy nextest ...` | 运行 `cargo nextest run`，默认注入 `--status-level=fail` 并结构化提取失败/慢测试/超时详情（超时或中断也保留摘要，需安装 `cargo-nextest`） |
-| `cargoy doctor [--sizes] [--format text\|json]` | 自动发现子目录 workspace（如 `src-tauri/Cargo.toml`），审计生效配置、wrapper/incremental 冲突、断链 `target/` 软链、`sccache` 多级缓存健康/默认 L0 占用率与 `SCCACHE_ENDPOINT` TCP 连通性、版本管理器 shim（`rustc`/`cargo`/`cargo-nextest`）、残留 `target/debug/incremental/` 与缺失或部分缺失的 `[profile.dev]` / `[profile.dev.package."*"]` 优化、`cargoy setup` 受管块版本漂移、链接器/平台不匹配、工具链问题与 worktree（`--format json` 输出 `cargoy.doctor/1`；传 `--sizes` 统计递归 target 体积） |
-| `cargoy init --profile local-fast --write` | 增量 ON、`[build] rustc-wrapper = ""`（中和继承来的全局 sccache）、平台自适应链接器、`debug = "line-tables-only"` |
-| `cargoy init --profile multi-worktree --write` | `rustc-wrapper = "sccache"`（从 PATH 解析）、`CARGO_INCREMENTAL = "0"`、按 worktree 隔离 `target/` |
+| `cargoy doctor [--sizes] [--format text\|json]` | 自动发现子目录 workspace（如 `src-tauri/Cargo.toml`），审计生效配置（含 `[build] incremental` 与 `sccache` 混合模式）、wrapper/incremental 冲突、断链 `target/` 软链与 Windows NTFS Junction、自定义 crates.io 镜像 TCP 连通性、`sccache` 多级缓存健康/默认 L0 占用率/S3 凭据/非缓存计数与 `SCCACHE_ENDPOINT` TCP 连通性、版本管理器 shim（`mise`/`asdf`/`rtx`/`vfox`/`scoop`，覆盖 `rustc`/`cargo`/`cargo-nextest`/`sccache`）、`rustup` 失效默认工具链、残留 `target/debug/incremental/` 与缺失或部分缺失的 `[profile.dev]` / `[profile.dev.package."*"]` 优化、`cargoy setup` 受管块版本漂移、Windows 卷类型（NTFS/ReFS）与 `LongPathsEnabled`、链接器/平台不匹配与 worktree（`--format json` 输出 `cargoy.doctor/1`；传 `--sizes` 统计递归 target 体积） |
+| `cargoy init --profile local-fast [--linker auto\|default\|lld-link\|rust-lld\|mold\|lld] --write` | 增量 ON、`[build] rustc-wrapper = ""`（中和继承来的全局 sccache）、平台自适应链接器（Windows MSVC 默认保守保留 `link.exe`，可按需 `--linker lld-link`/`rust-lld`）、`debug = "line-tables-only"` |
+| `cargoy init --profile multi-worktree [--linker ...] --write` | `rustc-wrapper = "sccache"`（从 PATH 解析）、`CARGO_INCREMENTAL = "0"`、按 worktree 隔离 `target/` |
 | `cargoy setup [--check] [--dry-run] [--file PATH]` | 检查/创建/追加/更新已有的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.github/copilot-instructions.md` 中的受管 `<!-- cargoy:managed:start/end -->` 规则块（都不存在时创建 `AGENTS.md`）；块外用户文本保持不变 |
-| `cargoy gc [--apply] [--merged] [--sweep-build-hashes] [--sweep-incremental] [--sizes] [--stale-days N] [--follow-symlinks-under PATH] [--format text\|json] [--prune]` | 预演/删除根或子目录 workspace 下陈旧或已合并且干净（`--merged`）的次级 worktree `target/`、保留 worktree 下 Cargo 1.100 遗留的 per-crate `build/<crate>/<hash>` 缓存目录（`--sweep-build-hashes`，每个 crate 保留最新 hash），以及 sccache 启用时未使用的 `target/<profile>/incremental/`（`--sweep-incremental`）；按 inode 对硬链接去重；默认跳过 `MAIN` 递归扫描（传 `--sizes` 统计）；活跃树短路；断链标记 `[BROKEN]` 且永不删除；符号链接白名单支持 `--follow-symlinks-under`、`CARGOY_FOLLOW_SYMLINKS_UNDER` 或 `~/.config/cargoy/config.toml`；`--format json` 输出 `cargoy.gc/1`；`--apply --prune` 同时执行 `git worktree prune` |
+| `cargoy gc [--apply] [--merged] [--sweep-build-hashes] [--sweep-incremental] [--sizes] [--stale-days N] [--follow-symlinks-under PATH] [--format text\|json] [--prune]` | 预演/删除根或子目录 workspace 下陈旧或已合并且干净（`--merged`）的次级 worktree `target/`、保留 worktree 下 Cargo 1.100 遗留的 per-crate `build/<crate>/<hash>` 缓存目录（`--sweep-build-hashes`，每个 crate 保留最新 hash），以及 sccache 启用且未开启增量时未使用的 `target/<profile>/incremental/`（`--sweep-incremental`）；按 inode 对硬链接去重；默认跳过 `MAIN` 递归扫描（传 `--sizes` 统计）；活跃树短路；断链软链与 Windows NTFS Junction 标记 `[BROKEN]` 且永不删除；软链/Junction 白名单支持 `--follow-symlinks-under`、`CARGOY_FOLLOW_SYMLINKS_UNDER` 或用户配置；Windows 删除自动处理只读属性与超长路径；`--format json` 输出 `cargoy.gc/1`；`--apply --prune` 同时执行 `git worktree prune` |
 
-可选用户级默认配置位于 `~/.config/cargoy/config.toml`（或 `$CARGOY_CONFIG`，设为空字符串可禁用）：`[gc]` 支持 `follow_symlinks_under` 与 `stale_days`；`[doctor]` 支持 `ignore_advisories`（对应 `doctor` 输出的 `[code]` 标签）。CLI 参数优先级始终最高。
+可选用户级默认配置位于 `~/.config/cargoy/config.toml`（Windows 下不存在时自动回退到 `%APPDATA%\cargoy\config.toml`，或通过 `$CARGOY_CONFIG` 指定、设为空字符串可禁用）：`[gc]` 支持 `follow_symlinks_under` 与 `stale_days`；`[doctor]` 支持 `ignore_advisories`（对应 `doctor` 输出的 `[code]` 标签）。CLI 参数优先级始终最高。
 
 `init --write` 遇到非 cargoy 生成的 `.cargo/config.toml` 会拒绝覆盖，需显式加 `--force`。备份不会覆盖旧备份：第一份叫 `config.toml.bak`，之后使用带时间戳的文件名。
 
@@ -128,7 +128,7 @@ cargoy gc --merged                         # 预演清理过期及已合并且�
 - 子目录 workspace 自动发现仅向下探测 `--dir` 下一级目录（以及当前 git worktree 内向上父目录）；更深层的 monorepo 需显式传 `--dir` 或 `--manifest-path`。
 - 压缩与级联折叠采用启发式规则并刻意保守；更重视完整性而非简洁时可加 `--no-cascade-fold`。
 - `doctor` 使用 `tomllib` 解析 Cargo 配置链；Python < 3.11 时配置审计会静默降级。
-- CI 在 Ubuntu/macOS/Windows 上跑 CLI 端到端测试；Windows 链接器预设生成尚未在真实 MSVC 工具链上验证。
+- CI 在 Ubuntu/macOS/Windows 上跑 CLI 端到端测试；已在 macOS（arm64）与 Windows（x86_64 MSVC）真机验证。
 - 构建脚本、链接器或 wrapper 失败且没有 `compiler-message` JSON 时，诊断通过 `[cargo stderr]` 呈现而非压缩；已有编译诊断时也会提取 cargo 层面的 `error:` 行作为补充根因。
 
 ## Agent 技能

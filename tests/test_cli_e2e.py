@@ -26,7 +26,7 @@ edition = "2021"
 """
 
 
-def _isolated_env(cargo_home: Path) -> dict[str, str]:
+def _isolated_env(cargo_home: Path, *, neutralize_wrapper: bool = False) -> dict[str, str]:
     env = os.environ.copy()
     env["CARGO_HOME"] = str(cargo_home)
     env["CARGO_NET_OFFLINE"] = "true"
@@ -41,6 +41,12 @@ def _isolated_env(cargo_home: Path) -> dict[str, str]:
         "CARGOY_FOLLOW_SYMLINKS_UNDER",
     ):
         env.pop(key, None)
+    if neutralize_wrapper:
+        # On Windows, TEMP lives under %USERPROFILE%, so Cargo's ancestor walk can still
+        # load ~/.cargo/config.toml even when CARGO_HOME is overridden; empty-string env
+        # neutralizes an inherited rustc-wrapper cleanly.
+        env["RUSTC_WRAPPER"] = ""
+        env["RUSTC_WORKSPACE_WRAPPER"] = ""
     return env
 
 
@@ -51,6 +57,8 @@ def _run(args: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Complete
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
 
@@ -144,7 +152,7 @@ class CargoCheckE2ETests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "crate"
             root.mkdir()
-            env = _isolated_env(Path(tmp) / "cargo_home")
+            env = _isolated_env(Path(tmp) / "cargo_home", neutralize_wrapper=True)
             self._make_crate(
                 root,
                 'fn main() {\n    let x: String = 1;\n    println!("{}", x);\n}\n',
@@ -173,7 +181,7 @@ class CargoCheckE2ETests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "crate"
             root.mkdir()
-            env = _isolated_env(Path(tmp) / "cargo_home")
+            env = _isolated_env(Path(tmp) / "cargo_home", neutralize_wrapper=True)
             self._make_crate(root, 'fn main() {\n    println!("ok");\n}\n')
             proc = _run(["check", "--timeout", "30", "--format", "json"], root, env)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -185,7 +193,7 @@ class CargoCheckE2ETests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo_root = Path(tmp) / "app"
             sub = repo_root / "src-tauri"
-            env = _isolated_env(Path(tmp) / "cargo_home")
+            env = _isolated_env(Path(tmp) / "cargo_home", neutralize_wrapper=True)
             self._make_crate(
                 sub,
                 'fn main() {\n    let x: String = 1;\n    println!("{}", x);\n}\n',
@@ -217,7 +225,7 @@ class CargoNextestE2ETests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "crate"
             root.mkdir()
-            env = _isolated_env(Path(tmp) / "cargo_home")
+            env = _isolated_env(Path(tmp) / "cargo_home", neutralize_wrapper=True)
 
             self._make_crate(root, "pub fn bad() -> String { 1 }\n")
             proc = _run(["nextest", "--format", "json"], root, env)
@@ -256,7 +264,13 @@ class GcCliTests(unittest.TestCase):
 
     def _git(self, args: list[str], cwd: Path) -> None:
         proc = subprocess.run(
-            ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
         )
         if proc.returncode != 0:
             self.fail(f"git {' '.join(args)} failed: {proc.stderr}")

@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 Cargo excels at building Rust. `cargoy` complements it with the missing layer of **explainability**, **safe defaults**, and **worktree disk hygiene** — without replacing Cargo, rewriting `rustc`, or running a build daemon.
 
-> Status: **early MVP (0.6.0)**. Python reference implementation, single file, zero pip dependencies. The public interface is small and may evolve before 1.0. Real-repository benchmarks and a compiled (Rust) distribution are planned.
+> Status: **early MVP (0.6.1)**. Python reference implementation, single file, zero pip dependencies. The public interface is small and may evolve before 1.0. Real-repository benchmarks and a compiled (Rust) distribution are planned.
 
 ## Why (`cargo why?`)
 
@@ -32,7 +32,7 @@ Cargo excels at building Rust. `cargoy` complements it with the missing layer of
 - `cargo` / `rustc` on `PATH`
 - Optional: `git` (worktree detection, `--merged`, and `gc`), `sccache` (`multi-worktree` preset), `cargo-nextest` (`cargoy nextest`)
 
-Verified on macOS (arm64) with Rust 1.100.1; CI runs unit tests and CLI e2e on Ubuntu, macOS, and Windows. Windows linker preset generation has not been verified against a real MSVC toolchain yet.
+Verified on macOS (arm64) and Windows (x86_64 MSVC) with Rust 1.100.1; CI runs unit tests and CLI e2e on Ubuntu, macOS, and Windows.
 
 ## Install
 
@@ -78,13 +78,13 @@ cargoy gc --merged                         # dry-run stale & clean merged worktr
 | `cargoy test ...` | Runs `cargo test`, appends a concise libtest tail (failures + `test result:` line) |
 | `cargoy test --no-run` | Compiles tests only |
 | `cargoy nextest ...` | Runs `cargo nextest run` with `--status-level=fail` by default, structured failure/slow/timeout summarization (including on timeout/interrupt), and compressed diagnostics (requires `cargo-nextest`) |
-| `cargoy doctor [--sizes] [--format text\|json]` | Discovers subdirectory workspaces (e.g. `src-tauri/Cargo.toml`), audits effective Cargo config, wrapper/incremental conflicts, broken `target/` symlinks, `sccache` multi-level health/default L0 utilization/`SCCACHE_ENDPOINT` TCP reachability, version-manager shims (`rustc`/`cargo`/`cargo-nextest`), stale `target/debug/incremental/` & missing or partial `[profile.dev]` / `[profile.dev.package."*"]` tuning, drifted `cargoy setup` blocks, linker/OS mismatch, toolchain issues, and worktrees (`--format json` emits `cargoy.doctor/1`; pass `--sizes` for recursive target sizes) |
-| `cargoy init --profile local-fast --write` | Incremental ON, `[build] rustc-wrapper = ""` (neutralizes an inherited global sccache), platform-adaptive linker, `debug = "line-tables-only"` |
-| `cargoy init --profile multi-worktree --write` | `rustc-wrapper = "sccache"` (resolved via PATH), `CARGO_INCREMENTAL = "0"`, per-worktree `target/` guidance |
+| `cargoy doctor [--sizes] [--format text\|json]` | Discovers subdirectory workspaces (e.g. `src-tauri/Cargo.toml`), audits effective Cargo config (including `[build] incremental` and hybrid `sccache` mode), wrapper/incremental conflicts, broken `target/` symlinks/Windows NTFS junctions, custom crates.io mirror TCP reachability, `sccache` multi-level health/default L0 utilization/S3 credentials/non-cacheable counts/`SCCACHE_ENDPOINT` TCP reachability, version-manager shims (`mise`/`asdf`/`rtx`/`vfox`/`scoop` across `rustc`/`cargo`/`cargo-nextest`/`sccache`), missing `rustup` default toolchains, stale `target/debug/incremental/` & missing or partial `[profile.dev]` / `[profile.dev.package."*"]` tuning, drifted `cargoy setup` blocks, Windows NTFS/ReFS & `LongPathsEnabled`, linker/OS mismatch, and worktrees (`--format json` emits `cargoy.doctor/1`; pass `--sizes` for recursive target sizes) |
+| `cargoy init --profile local-fast [--linker auto\|default\|lld-link\|rust-lld\|mold\|lld] --write` | Incremental ON, `[build] rustc-wrapper = ""` (neutralizes an inherited global sccache), platform-adaptive linker (keeps MSVC `link.exe` by default on Windows unless `--linker lld-link`/`rust-lld` is passed), `debug = "line-tables-only"` |
+| `cargoy init --profile multi-worktree [--linker ...] --write` | `rustc-wrapper = "sccache"` (resolved via PATH), `CARGO_INCREMENTAL = "0"`, per-worktree `target/` guidance |
 | `cargoy setup [--check] [--dry-run] [--file PATH]` | Check/create/append/update a managed `<!-- cargoy:managed:start/end -->` rules block in existing `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md` (or create `AGENTS.md`); user text outside the block is preserved |
-| `cargoy gc [--apply] [--merged] [--sweep-build-hashes] [--sweep-incremental] [--sizes] [--stale-days N] [--follow-symlinks-under PATH] [--format text\|json] [--prune]` | Dry-run/delete stale or clean merged (`--merged`) secondary worktree `target/` dirs, stale Cargo 1.100 per-crate build hashes across retained worktree targets (`--sweep-build-hashes`, keeping newest per crate), and unused `target/<profile>/incremental/` dirs under sccache (`--sweep-incremental`); deduplicates hardlinks by inode; skips `MAIN` scan unless `--sizes` is passed; active trees short-circuit; broken symlinks show `[BROKEN]` and are never pruned; symlinked targets accept `--follow-symlinks-under`, `CARGOY_FOLLOW_SYMLINKS_UNDER`, or `~/.config/cargoy/config.toml`; `--format json` emits `cargoy.gc/1`; `--apply --prune` also runs `git worktree prune` |
+| `cargoy gc [--apply] [--merged] [--sweep-build-hashes] [--sweep-incremental] [--sizes] [--stale-days N] [--follow-symlinks-under PATH] [--format text\|json] [--prune]` | Dry-run/delete stale or clean merged (`--merged`) secondary worktree `target/` dirs, stale Cargo 1.100 per-crate build hashes across retained worktree targets (`--sweep-build-hashes`, keeping newest per crate), and unused `target/<profile>/incremental/` dirs under sccache (`--sweep-incremental`, preserving active `[build] incremental = true` dirs); deduplicates hardlinks by inode; skips `MAIN` scan unless `--sizes` is passed; active trees short-circuit; broken symlinks/Windows NTFS junctions show `[BROKEN]` and are never pruned; symlink/junction targets accept `--follow-symlinks-under`, `CARGOY_FOLLOW_SYMLINKS_UNDER`, or user config (`~/.config/cargoy/config.toml` / `%APPDATA%\cargoy\config.toml`); handles Windows read-only/long paths on delete; `--format json` emits `cargoy.gc/1`; `--apply --prune` also runs `git worktree prune` |
 
-Optional user defaults live in `~/.config/cargoy/config.toml` (or `$CARGOY_CONFIG`, set empty to disable): `[gc]` supports `follow_symlinks_under` and `stale_days`; `[doctor]` supports `ignore_advisories` (using the `[code]` tags printed by `doctor`). CLI flags always take precedence.
+Optional user defaults live in `~/.config/cargoy/config.toml` (falling back to `%APPDATA%\cargoy\config.toml` on Windows, or `$CARGOY_CONFIG`, set empty to disable): `[gc]` supports `follow_symlinks_under` and `stale_days`; `[doctor]` supports `ignore_advisories` (using the `[code]` tags printed by `doctor`). CLI flags always take precedence.
 
 `init --write` refuses to overwrite an existing `.cargo/config.toml` that was not generated by cargoy unless `--force` is passed. Backups never clobber earlier backups: the first is `config.toml.bak`, later ones get timestamped names.
 
@@ -128,7 +128,7 @@ Warm-cache overhead in the same harness is roughly **+75 ms** per invocation on 
 - Subdirectory workspace discovery checks one directory level below `--dir` (plus parent directories within the git worktree); deeper monorepos need `--dir` or `--manifest-path`.
 - Compression and cascade folding are heuristic and intentionally conservative; use `--no-cascade-fold` when exact diagnostic listing matters more than brevity.
 - `doctor` parses the Cargo config chain with `tomllib`; on Python < 3.11 config auditing degrades silently.
-- CI runs CLI e2e on Ubuntu/macOS/Windows; Windows linker preset generation has not been verified against a real MSVC toolchain yet.
+- CI runs CLI e2e on Ubuntu/macOS/Windows; real-device verification covers macOS (arm64) and Windows (x86_64 MSVC).
 - Build-script/linker/wrapper failures without `compiler-message` JSON are surfaced through `[cargo stderr]` rather than compressed; cargo-level `error:` lines are still extracted even when compiler diagnostics exist.
 
 ## Agent skill

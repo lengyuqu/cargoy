@@ -4,9 +4,9 @@ description: Run token-efficient Rust check/clippy/test diagnostics and manage w
 compatibility: Requires `cargoy` on PATH (Python 3.11+ for the current script) and cargo/rustc; git for worktree features; sccache for the multi-worktree preset. Harness-agnostic; any shell-capable agent.
 license: MIT OR Apache-2.0
 metadata:
-  version: "0.6.0"
+  version: "0.6.1"
   author: "yuqu"
-  last_updated: "2026-12-24"
+  last_updated: "2026-12-25"
   agent_created: "true"
 ---
 
@@ -39,14 +39,14 @@ Use `cargoy` instead of raw `cargo check` / `cargo clippy` / `cargo test` to kee
   ```
   Extra arguments are forwarded straight to cargo/nextest (`--` is optional; use `--` only to force all remaining args to the test harness). `cargoy nextest` injects `--status-level=fail` by default (unless `--status-level` or `NEXTEST_STATUS_LEVEL` is set), drops `PASS` noise, preserves all `FAIL`/`TIMEOUT`/`LEAK`/`SLOW` headlines and panic/assertion snippets, and still emits summaries on timeout or interrupt. Pass `--timeout SECONDS` to `check`/`clippy`/`test`/`nextest` to abort a long build cleanly and flush diagnostics collected so far (partial output is also flushed on `SIGINT`/`SIGTERM`).
 
-- **Environment & conflict audit** (discovers subdirectory workspaces such as `src-tauri/Cargo.toml`, resolves effective Cargo config in Cargo's merge order: project → ancestors → `$CARGO_HOME/config.toml` → env; flags `sccache` + `CARGO_INCREMENTAL=1`, broken `target/` symlinks, `mold` off Linux, Cranelift on non-nightly, shared `CARGO_TARGET_DIR` across worktrees, missing sccache binary; probes `sccache --show-stats --stats-format json`, default L0 disk usage & capacity utilization, and `SCCACHE_ENDPOINT` TCP reachability; warns with stable advisory codes on version-manager shims, stale `target/debug/incremental/` under sccache, missing or partial `[profile.dev]` / `[profile.dev.package."*"]` tuning, and drifted `cargoy setup` blocks):
+- **Environment & conflict audit** (discovers subdirectory workspaces such as `src-tauri/Cargo.toml`, resolves effective Cargo config in Cargo's merge order including `[build] incremental`: project → ancestors → `$CARGO_HOME/config.toml` → env; flags `sccache` + `CARGO_INCREMENTAL=1` conflicts while recognizing `[build] incremental = true` hybrid mode, broken `target/` symlinks and Windows NTFS junctions, unreachable custom crates.io mirrors, `mold` off Linux, Cranelift on non-nightly, shared `CARGO_TARGET_DIR` across worktrees, missing sccache binary; probes `sccache --show-stats --stats-format json`, default L0 disk usage & capacity utilization, S3 credentials, non-cacheable counts, and `SCCACHE_ENDPOINT` TCP reachability; warns with stable advisory codes on version-manager/scoop shims, missing `rustup` default toolchains, stale `target/debug/incremental/` under sccache, missing or partial `[profile.dev]` / `[profile.dev.package."*"]` tuning, and drifted `cargoy setup` blocks; reports Windows NTFS/ReFS & `LongPathsEnabled`):
   ```bash
   cargoy doctor              # fast default (skips recursive target/ size walks; still reports L0 sccache usage)
   cargoy doctor --sizes      # also compute recursive target/ sizes (slower on external/USB disks)
   cargoy doctor --format json # emits schema "cargoy.doctor/1"
   ```
 
-- **Generate platform-adaptive `.cargo/config.toml` preset** (refuses to overwrite a non-cargoy config unless `--force` is passed; backups are timestamped when needed):
+- **Generate platform-adaptive `.cargo/config.toml` preset** (refuses to overwrite a non-cargoy config unless `--force` is passed; backups are timestamped when needed; supports `--linker auto|default|msvc|lld-link|rust-lld|mold|lld`):
   - Single-repo rapid edits (incremental ON, inherited `rustc-wrapper` neutralized via `[build] rustc-wrapper = ""`, fast OS linker):
     ```bash
     cargoy init --profile local-fast --write
@@ -77,7 +77,7 @@ Use `cargoy` instead of raw `cargo check` / `cargo clippy` / `cargo test` to kee
   cargoy gc --follow-symlinks-under /path/to/external-targets    # dry-run including symlinked targets under PATH
   ```
 
-- **Optional user config (`~/.config/cargoy/config.toml` or `$CARGOY_CONFIG`)**:
+- **Optional user config (`~/.config/cargoy/config.toml`, Windows fallback `%APPDATA%\cargoy\config.toml`, or `$CARGOY_CONFIG`)**:
   Supports `[gc]` (`follow_symlinks_under = [...]`, `stale_days = 3.0`) and `[doctor]` (`ignore_advisories = ["shim"]`). CLI flags override config values; set `CARGOY_CONFIG=""` to disable.
 
 ## Agent Rules

@@ -273,10 +273,15 @@ class VersionContractTests(unittest.TestCase):
 class ProfileIncrementalTests(unittest.TestCase):
     def _resolve(self, root: Path) -> tuple[str, str]:
         env = {"CARGO_HOME": str(root / "cargo_home")}
+        resolved_root = root.resolve()
         with mock.patch.dict(os.environ, env, clear=False):
             for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_INCREMENTAL"):
                 os.environ.pop(key, None)
-            chain = cargoy.cargo_config_chain(root)
+            chain = [
+                s
+                for s in cargoy.cargo_config_chain(root)
+                if s.path.resolve().is_relative_to(resolved_root)
+            ]
             return cargoy._effective_incremental(chain, root)
 
     def test_profile_incremental_in_config_toml_is_honored(self) -> None:
@@ -1180,7 +1185,7 @@ class V06ConfigJsonAndSweepTests(unittest.TestCase):
                 d.mkdir()
             cfg_file = root / "config.toml"
             cfg_file.write_text(
-                f'[gc]\nfollow_symlinks_under = ["{cfg_dir}"]\nstale_days = 7.5\n\n'
+                f"[gc]\nfollow_symlinks_under = [{json.dumps(str(cfg_dir))}]\nstale_days = 7.5\n\n"
                 '[doctor]\nignore_advisories = ["Shim", "dev-profile"]\n',
                 encoding="utf-8",
             )
@@ -1318,12 +1323,17 @@ class V06ConfigJsonAndSweepTests(unittest.TestCase):
                 {"path": str(sec_wt), "branch": "refs/heads/active"},
             ]
             env = {"CARGO_HOME": str(root / "cargo_home"), "CARGOY_CONFIG": ""}
+            real_chain = cargoy.cargo_config_chain
+
+            def _scoped_chain(p: Path) -> list[cargoy.CargoConfigSource]:
+                return [s for s in real_chain(p) if s.path.resolve().is_relative_to(root)]
 
             # Dry-run JSON: sweeps both retained targets for hashes + incremental dirs
             out = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=False),
                 mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                mock.patch("cargoy.cargo_config_chain", side_effect=_scoped_chain),
                 contextlib.redirect_stdout(out),
             ):
                 os.environ.pop("RUSTC_WRAPPER", None)
@@ -1356,6 +1366,7 @@ class V06ConfigJsonAndSweepTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, {**env, "CARGO_INCREMENTAL": "1"}, clear=False),
                 mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                mock.patch("cargoy.cargo_config_chain", side_effect=_scoped_chain),
                 contextlib.redirect_stdout(out_skip),
             ):
                 os.environ.pop("RUSTC_WRAPPER", None)
@@ -1383,6 +1394,7 @@ class V06ConfigJsonAndSweepTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, env, clear=False),
                 mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                mock.patch("cargoy.cargo_config_chain", side_effect=_scoped_chain),
                 contextlib.redirect_stdout(out_apply),
             ):
                 os.environ.pop("RUSTC_WRAPPER", None)
@@ -1409,6 +1421,381 @@ class V06ConfigJsonAndSweepTests(unittest.TestCase):
                 self.assertFalse((wt_dir / "target" / "debug" / "build" / "crate_x" / "0000000000000001").exists())
                 self.assertTrue((wt_dir / "target" / "debug" / "build" / "crate_x" / "0000000000000002").exists())
                 self.assertFalse((wt_dir / "target" / "debug" / "incremental").exists())
+
+
+class WindowsAndHybridOptimizationsTests(unittest.TestCase):
+    @staticmethod
+    def _backdate(path: Path, days: float = 5.0) -> None:
+        old = time.time() - days * 86400
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in dirs + files:
+                os.utime(os.path.join(root, name), (old, old))
+        os.utime(path, (old, old))
+
+    def test_build_incremental_precedence_and_hybrid_sccache_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".cargo").mkdir()
+            cfg = root / ".cargo" / "config.toml"
+            cfg.write_text(
+                '[build]\nincremental = true\nrustc-wrapper = "sccache"\n',
+                encoding="utf-8",
+            )
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "demo"\nversion = "0.1.0"\n\n[profile.dev]\nincremental = false\ndebug = "line-tables-only"\n\n'
+                '[profile.dev.package."*"]\nopt-level = 2\ndebug = false\n',
+                encoding="utf-8",
+            )
+            inc = root / "target" / "debug" / "incremental"
+            inc.mkdir(parents=True)
+            (inc / "active.bin").write_bytes(b"1234")
+
+            env = {"CARGO_HOME": str(root / "cargo_home"), "CARGOY_CONFIG": ""}
+            with mock.patch.dict(os.environ, env, clear=False):
+                for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_INCREMENTAL"):
+                    os.environ.pop(key, None)
+                chain = cargoy.cargo_config_chain(root)
+                inc_val, inc_src = cargoy._effective_incremental(chain, root)
+            self.assertEqual(inc_val, "1")
+            self.assertIn("[build].incremental", inc_src)
+
+            # Doctor treats [build].incremental=true + sccache as hybrid advisory (exit 0),
+            # not a hard conflict, and does not flag active incremental dir as stale.
+            probe = {
+                "ok": True,
+                "version": "0.22.0",
+                "location": "s3, name: sccache, prefix: /",
+                "cache_size": None,
+                "max_cache_size": None,
+                "hits": 12,
+                "misses": 3,
+                "non_cacheable_compilations": 4,
+                "not_cached": {"incremental": 3, "proc-macro": 1},
+                "basedirs": [],
+                "timeouts": 0,
+                "read_errors": 0,
+                "write_errors": 0,
+                "cache_errors": 0,
+                "levels": [],
+            }
+            doc_out = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {**env, "AWS_ACCESS_KEY_ID": "test-key"},
+                    clear=False,
+                ),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                mock.patch(
+                    "cargoy.shutil.which",
+                    side_effect=lambda name: f"/usr/bin/{name}" if name in ("rustc", "cargo", "sccache") else None,
+                ),
+                mock.patch("cargoy.run_cmd_capture", return_value=(0, "rustc 1.100.1", "")),
+                mock.patch("cargoy._probe_sccache_stats", return_value=probe),
+                contextlib.redirect_stdout(doc_out),
+            ):
+                for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_INCREMENTAL", "SCCACHE_ENDPOINT"):
+                    os.environ.pop(key, None)
+                rc = cargoy.cmd_doctor(argparse.Namespace(dir=str(root), sizes=False, format="json"))
+            self.assertEqual(rc, 0)
+            payload = json.loads(doc_out.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["conflicts"], [])
+            codes = {a["code"] for a in payload["advisories"]}
+            self.assertIn("sccache-hybrid-incremental", codes)
+            self.assertNotIn("stale-incremental", codes)
+            self.assertEqual(payload["sccache"]["version"], "0.22.0")
+            self.assertEqual(payload["sccache"]["non_cacheable_compilations"], 4)
+
+            # gc --sweep-incremental must NOT delete active incremental dir under [build] incremental = true
+            gc_out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                contextlib.redirect_stdout(gc_out),
+            ):
+                for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_INCREMENTAL"):
+                    os.environ.pop(key, None)
+                rc_gc = cargoy.cmd_gc(
+                    argparse.Namespace(
+                        dir=str(root),
+                        stale_days=3.0,
+                        apply=True,
+                        merged=False,
+                        sizes=False,
+                        sweep_build_hashes=False,
+                        sweep_incremental=True,
+                        format="json",
+                        prune=False,
+                        follow_symlinks_under=None,
+                    )
+                )
+            self.assertEqual(rc_gc, 0)
+            gc_payload = json.loads(gc_out.getvalue())
+            self.assertEqual(gc_payload["incremental_dirs"], [])
+            self.assertIn("incremental is enabled", gc_payload["incremental_skipped_reason"])
+            self.assertTrue(inc.is_dir())
+
+    def test_scoop_shim_mirror_s3_creds_and_rustup_default_audit(self) -> None:
+        self.assertEqual(
+            cargoy._detect_tool_shim(r"C:\Users\Administrator\scoop\shims\sccache.exe"),
+            "scoop",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "config.toml").write_text(
+                '[source.crates-io]\nreplace-with = "local-mirror"\n\n'
+                '[source.local-mirror]\nregistry = "sparse+http://127.0.0.1:8091/crates-index/"\n\n'
+                '[build]\nrustc-wrapper = "sccache"\n',
+                encoding="utf-8",
+            )
+            rustup_home = root / "rustup_home"
+            rustup_home.mkdir()
+            (rustup_home / "settings.toml").write_text(
+                'default_toolchain = "1.97.1-x86_64-pc-windows-msvc"\n',
+                encoding="utf-8",
+            )
+            probe = {
+                "ok": True,
+                "version": "0.22.0",
+                "location": "s3, name: sccache, prefix: /",
+                "cache_size": None,
+                "max_cache_size": None,
+                "hits": 0,
+                "misses": 0,
+                "non_cacheable_compilations": 0,
+                "not_cached": {},
+                "basedirs": [],
+                "timeouts": 0,
+                "read_errors": 0,
+                "write_errors": 0,
+                "cache_errors": 0,
+                "levels": [],
+            }
+            env = {
+                "CARGO_HOME": str(root / "cargo_home"),
+                "RUSTUP_HOME": str(rustup_home),
+                "CARGO_INCREMENTAL": "0",
+                "CARGOY_CONFIG": "",
+            }
+
+            def fake_which(name: str) -> str | None:
+                if name == "sccache":
+                    return "/home/u/scoop/shims/sccache"
+                if name in ("rustc", "cargo", "rustup"):
+                    return f"/usr/bin/{name}"
+                return None
+
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                mock.patch("cargoy.shutil.which", side_effect=fake_which),
+                mock.patch("cargoy.run_cmd_capture", return_value=(0, "rustc 1.100.1", "")),
+                mock.patch("cargoy._probe_sccache_stats", return_value=probe),
+                mock.patch("cargoy._probe_endpoint_tcp", return_value=(False, "127.0.0.1:8091 unreachable")),
+                mock.patch("cargoy.Path.home", return_value=root),
+                contextlib.redirect_stdout(out),
+            ):
+                for k in (
+                    "RUSTC_WRAPPER",
+                    "RUSTC_WORKSPACE_WRAPPER",
+                    "SCCACHE_ENDPOINT",
+                    "SCCACHE_BUCKET",
+                    "SCCACHE_S3_NO_CREDENTIALS",
+                    "AWS_ACCESS_KEY_ID",
+                    "AWS_PROFILE",
+                    "AWS_WEB_IDENTITY_TOKEN_FILE",
+                    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                    "CARGO_NET_OFFLINE",
+                ):
+                    os.environ.pop(k, None)
+                rc = cargoy.cmd_doctor(argparse.Namespace(dir=str(root), sizes=False, format="json"))
+            self.assertEqual(rc, 0)
+            data = json.loads(out.getvalue())
+            codes = {a["code"] for a in data["advisories"]}
+            self.assertIn("crates-mirror", codes)
+            self.assertIn("sccache-credentials", codes)
+            self.assertIn("shim", codes)
+            self.assertIn("rustup-default", codes)
+            self.assertEqual(data["mirror"]["name"], "local-mirror")
+            self.assertIs(data["mirror"]["reachable"], False)
+
+    def test_windows_linker_strategy_and_override(self) -> None:
+        with (
+            mock.patch("cargoy.shutil.which", side_effect=lambda n: r"C:\llvm\bin\lld-link.exe" if n in ("lld-link", "rustc") else None),
+            mock.patch("cargoy.run_cmd_capture", return_value=(0, "host: x86_64-pc-windows-msvc\n", "")),
+            mock.patch("cargoy._find_bundled_rust_lld", return_value=r"C:\rustup\bin\rust-lld.exe"),
+        ):
+            auto_cfg = cargoy.generate_config_toml("local-fast", "windows")
+            active_lines = [ln for ln in auto_cfg.splitlines() if not ln.lstrip().startswith("#")]
+            self.assertNotIn('linker = "lld-link"', "\n".join(active_lines))
+            self.assertIn('# linker = "lld-link"', auto_cfg)
+
+            opt_in = cargoy.generate_config_toml("local-fast", "windows", preferred_linker="lld-link")
+            self.assertIn('linker = "lld-link"', opt_in)
+
+            default_cfg = cargoy.generate_config_toml("local-fast", "windows", preferred_linker="default")
+            self.assertNotIn('linker = "lld-link"', default_cfg)
+
+    def test_streaming_utf8_and_process_tree_termination(self) -> None:
+        diag = compiler_message(message="类型不匹配: 期望 `String`", label="期望 `String`，找到整数")
+        script = (
+            "import sys\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            f"sys.stdout.write({diag!r} + '\\n')\n"
+            "sys.stdout.flush()\n"
+        )
+        res = cargoy._run_cargo_streaming([sys.executable, "-c", script], timeout=5.0)
+        self.assertEqual(res["rc"], 0)
+        compressed = cargoy.compress_cargo_json_stream([ln.rstrip("\r\n") for ln in res["stdout_lines"]])
+        self.assertEqual(len(compressed["errors"]), 1)
+        self.assertIn("类型不匹配", compressed["errors"][0].message)
+
+    def test_windows_appdata_config_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            appdata = root / "AppData"
+            win_cfg = appdata / "cargoy" / "config.toml"
+            win_cfg.parent.mkdir(parents=True)
+            win_cfg.write_text("[gc]\nstale_days = 9.0\n", encoding="utf-8")
+            with (
+                mock.patch("cargoy.sys.platform", "win32"),
+                mock.patch("cargoy.Path.home", return_value=root / "home"),
+                mock.patch.dict(os.environ, {"APPDATA": str(appdata)}, clear=False),
+            ):
+                os.environ.pop("CARGOY_CONFIG", None)
+                os.environ.pop("XDG_CONFIG_HOME", None)
+                self.assertEqual(cargoy._user_config_path(), win_cfg)
+
+    def test_gc_deletes_readonly_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main_wt = root / "main"
+            stale_wt = root / "stale"
+            (main_wt / "target").mkdir(parents=True)
+            ro_file = stale_wt / "target" / "debug" / "readonly.bin"
+            ro_file.parent.mkdir(parents=True)
+            ro_file.write_bytes(b"r" * 16)
+            self._backdate(stale_wt / "target", days=5.0)
+            os.chmod(ro_file, 0o444)
+
+            worktrees = [
+                {"path": str(main_wt), "branch": "refs/heads/main"},
+                {"path": str(stale_wt), "branch": "refs/heads/stale"},
+            ]
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"CARGOY_CONFIG": ""}, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                contextlib.redirect_stdout(out),
+            ):
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
+                rc = cargoy.cmd_gc(
+                    argparse.Namespace(
+                        dir=str(main_wt),
+                        stale_days=3.0,
+                        apply=True,
+                        merged=False,
+                        sizes=False,
+                        sweep_build_hashes=False,
+                        sweep_incremental=False,
+                        format="text",
+                        prune=False,
+                        follow_symlinks_under=None,
+                    )
+                )
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertFalse((stale_wt / "target").exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "NTFS junctions are Windows-only")
+    def test_windows_ntfs_junction_inspect_and_gc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ext = root / "ext"
+            ext.mkdir()
+            real_target = ext / "wt-target"
+            (real_target / "debug").mkdir(parents=True)
+            (real_target / "debug" / "a.bin").write_bytes(b"j" * 32)
+            self._backdate(real_target, days=5.0)
+
+            main_wt = root / "main"
+            wt = root / "wt"
+            (main_wt / "target").mkdir(parents=True)
+            wt.mkdir()
+            junc = wt / "target"
+            mk = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc), str(real_target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if mk.returncode != 0:
+                self.skipTest(f"mklink /J unavailable: {mk.stderr or mk.stdout}")
+
+            info = cargoy._inspect_target_path(junc)
+            self.assertTrue(info["present"])
+            self.assertTrue(info["is_symlink"])
+            self.assertTrue(info["is_junction"])
+            self.assertFalse(info["broken"])
+            self.assertEqual(cargoy.dir_stats(junc), (0, 0.0))
+
+            worktrees = [
+                {"path": str(main_wt), "branch": "refs/heads/main"},
+                {"path": str(wt), "branch": "refs/heads/feat"},
+            ]
+            # Without allowlist -> skipped as [SYMLINK]
+            out_skip = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"CARGOY_CONFIG": ""}, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                contextlib.redirect_stdout(out_skip),
+            ):
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
+                cargoy.cmd_gc(
+                    argparse.Namespace(
+                        dir=str(main_wt),
+                        stale_days=3.0,
+                        apply=True,
+                        merged=False,
+                        sizes=False,
+                        sweep_build_hashes=False,
+                        sweep_incremental=False,
+                        format="text",
+                        prune=False,
+                        follow_symlinks_under=None,
+                    )
+                )
+            self.assertIn("[SYMLINK]", out_skip.getvalue())
+            self.assertTrue(real_target.exists())
+
+            # With allowlist -> deletes real_target and unlinks junction cleanly
+            out_apply = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"CARGOY_CONFIG": ""}, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                contextlib.redirect_stdout(out_apply),
+            ):
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
+                rc = cargoy.cmd_gc(
+                    argparse.Namespace(
+                        dir=str(main_wt),
+                        stale_days=3.0,
+                        apply=True,
+                        merged=False,
+                        sizes=False,
+                        sweep_build_hashes=False,
+                        sweep_incremental=False,
+                        format="text",
+                        prune=False,
+                        follow_symlinks_under=[str(ext)],
+                    )
+                )
+            self.assertEqual(rc, 0, out_apply.getvalue())
+            self.assertFalse(real_target.exists())
+            self.assertFalse(junc.exists())
+            self.assertFalse(cargoy._is_link_or_junction(junc))
 
 
 if __name__ == "__main__":
