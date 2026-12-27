@@ -403,6 +403,131 @@ class GcCliTests(unittest.TestCase):
             self.assertIs(gc_json["ok"], True)
             self.assertEqual(gc_json["reclaimable_bytes"], 0)
 
+    def test_gc_superseded_remove_merged_worktrees_and_scan_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scan_root = Path(tmp).resolve() / "repos"
+            scan_root.mkdir()
+
+            # Repo 1: multi-worktree with targetful & targetless clean merged, dirty merged, unmerged, and same-day superseded hashes
+            r1 = scan_root / "repo1"
+            r1.mkdir()
+            self._git(["init", "-q", "-b", "main"], r1)
+            self._git(["config", "user.email", "test@example.com"], r1)
+            self._git(["config", "user.name", "test"], r1)
+            (r1 / "Cargo.toml").write_text(MINIMAL_MANIFEST, encoding="utf-8")
+            (r1 / ".gitignore").write_text("target/\n", encoding="utf-8")
+            self._git(["add", "."], r1)
+            self._git(["commit", "-qm", "init"], r1)
+
+            wt_root = Path(tmp).resolve() / "wts"
+            wt_clean_target = wt_root / "clean-with-target"
+            wt_clean_notarget = wt_root / "clean-no-target"
+            wt_dirty = wt_root / "dirty-merged"
+            wt_unmerged = wt_root / "unmerged"
+            self._git(["worktree", "add", "-q", "-b", "clean-target", str(wt_clean_target)], r1)
+            self._git(["worktree", "add", "-q", "-b", "clean-notarget", str(wt_clean_notarget)], r1)
+            self._git(["worktree", "add", "-q", "-b", "dirty-merged", str(wt_dirty)], r1)
+            self._git(["worktree", "add", "-q", "-b", "unmerged", str(wt_unmerged)], r1)
+
+            (wt_unmerged / "u.txt").write_text("wip\n", encoding="utf-8")
+            self._git(["add", "."], wt_unmerged)
+            self._git(["commit", "-qm", "unmerged"], wt_unmerged)
+            (wt_dirty / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+
+            for w in (wt_clean_target, wt_dirty, wt_unmerged):
+                (w / "target" / "debug").mkdir(parents=True)
+                (w / "target" / "debug" / "bin").write_bytes(b"w" * 24)
+
+            r1_build = r1 / "target" / "debug" / "build" / "cargoy_e2e"
+            alpha_old = r1_build / "0000000000000001"
+            alpha_new = r1_build / "0000000000000002"
+            beta_only = r1_build / "0000000000000003"
+            for h_dir, stem, nbytes, age_s in (
+                (alpha_old, "alpha", 64, 120),
+                (alpha_new, "alpha", 32, 10),
+                (beta_only, "beta", 48, 60),
+            ):
+                (h_dir / "out").mkdir(parents=True)
+                (h_dir / "out" / f"{stem}-{h_dir.name}").write_bytes(b"a" * nbytes)
+                self._backdate(h_dir, days=age_s / 86400.0)
+
+            # Repo 2: subdirectory src-tauri workspace with stale Cargo 1.100 hash
+            r2 = scan_root / "repo2"
+            (r2 / "src-tauri").mkdir(parents=True)
+            self._git(["init", "-q", "-b", "main"], r2)
+            self._git(["config", "user.email", "test@example.com"], r2)
+            self._git(["config", "user.name", "test"], r2)
+            (r2 / "src-tauri" / "Cargo.toml").write_text(MINIMAL_MANIFEST, encoding="utf-8")
+            (r2 / ".gitignore").write_text("target/\n", encoding="utf-8")
+            self._git(["add", "."], r2)
+            self._git(["commit", "-qm", "init"], r2)
+
+            r2_old = r2 / "src-tauri" / "target" / "debug" / "build" / "app" / "0000000000000004"
+            r2_new = r2 / "src-tauri" / "target" / "debug" / "build" / "app" / "0000000000000005"
+            (r2_old / "out").mkdir(parents=True)
+            (r2_old / "out" / f"app-{r2_old.name}").write_bytes(b"r" * 40)
+            self._backdate(r2_old, days=5.0)
+            (r2_new / "out").mkdir(parents=True)
+            (r2_new / "out" / f"app-{r2_new.name}").write_bytes(b"r" * 16)
+
+            env = _isolated_env(Path(tmp) / "cargo_home")
+            dry = _run(
+                [
+                    "gc",
+                    "--scan-root",
+                    str(scan_root),
+                    "--merged",
+                    "--superseded",
+                    "--remove-merged-worktrees",
+                    "--format",
+                    "json",
+                ],
+                Path(tmp),
+                env,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            dry_data = json.loads(dry.stdout)
+            self.assertIs(dry_data["multi_repo"], True)
+            self.assertEqual(len(dry_data["repos"]), 2)
+            # 24 (wt_clean_target) + 64 (alpha_old) + 40 (r2_old) = 128 bytes
+            self.assertEqual(dry_data["reclaimable_bytes"], 128)
+            self.assertEqual(dry_data["removed_worktree_count"], 2)
+            self.assertTrue(alpha_old.exists())
+            self.assertTrue(wt_clean_target.exists())
+            self.assertTrue(wt_clean_notarget.exists())
+
+            app = _run(
+                [
+                    "gc",
+                    "--scan-root",
+                    str(scan_root),
+                    "--merged",
+                    "--superseded",
+                    "--remove-merged-worktrees",
+                    "--apply",
+                    "--format",
+                    "json",
+                ],
+                Path(tmp),
+                env,
+            )
+            self.assertEqual(app.returncode, 0, app.stdout + app.stderr)
+            app_data = json.loads(app.stdout)
+            self.assertIs(app_data["ok"], True)
+            self.assertEqual(app_data["reclaimed_bytes"], 128)
+            self.assertEqual(app_data["removed_worktree_count"], 2)
+            self.assertIsInstance(app_data["actual_disk_freed_bytes"], int)
+            self.assertGreaterEqual(app_data["actual_disk_freed_bytes"], 0)
+            self.assertFalse(alpha_old.exists())
+            self.assertTrue(alpha_new.exists())
+            self.assertTrue(beta_only.exists())
+            self.assertFalse(r2_old.exists())
+            self.assertTrue(r2_new.exists())
+            self.assertFalse(wt_clean_target.exists())
+            self.assertFalse(wt_clean_notarget.exists())
+            self.assertTrue(wt_dirty.exists())
+            self.assertTrue(wt_unmerged.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

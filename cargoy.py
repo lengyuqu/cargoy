@@ -18,6 +18,7 @@ Solves three concrete pain points in AI-assisted & multi-worktree Rust workflows
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
 import os
@@ -42,7 +43,7 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 SCHEMA_CHECK = "cargoy.check/1"
 SCHEMA_DOCTOR = "cargoy.doctor/1"
 SCHEMA_GC = "cargoy.gc/1"
@@ -872,6 +873,7 @@ def _load_user_config() -> dict[str, Any]:
     """Load optional user defaults from `~/.config/cargoy/config.toml` (or `$CARGOY_CONFIG`)."""
     defaults: dict[str, Any] = {
         "follow_symlinks_under": [],
+        "scan_roots": [],
         "stale_days": None,
         "ignore_advisories": set(),
     }
@@ -890,6 +892,12 @@ def _load_user_config() -> dict[str, Any]:
         raw_follow = data.get("follow_symlinks_under")
     if isinstance(raw_follow, list):
         defaults["follow_symlinks_under"] = [s.strip() for s in raw_follow if isinstance(s, str) and s.strip()]
+
+    raw_scan = gc_tbl.get("scan_roots")
+    if raw_scan is None:
+        raw_scan = data.get("scan_roots")
+    if isinstance(raw_scan, list):
+        defaults["scan_roots"] = [s.strip() for s in raw_scan if isinstance(s, str) and s.strip()]
 
     raw_stale = gc_tbl.get("stale_days")
     if raw_stale is None:
@@ -1299,37 +1307,127 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     nextest = shutil.which("cargo-nextest")
     sccache = shutil.which("sccache")
 
-    rustc_ver = "missing"
-    if rustc:
-        _, out, _ = run_cmd_capture(["rustc", "--version"])
-        rustc_ver = out.strip() or "installed"
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        rustc_fut = pool.submit(run_cmd_capture, ["rustc", "--version"]) if rustc else None
+        worktrees = get_git_worktrees(cwd)
+        cur_wt_root = _find_current_worktree_root(cwd, worktrees)
+        cargo_root = _discover_cargo_root(cwd, cur_wt_root)
+        cargo_rel = (
+            cargo_root.relative_to(cur_wt_root)
+            if cur_wt_root is not None and cargo_root.is_relative_to(cur_wt_root)
+            else Path(".")
+        )
 
-    worktrees = get_git_worktrees(cwd)
-    cur_wt_root = _find_current_worktree_root(cwd, worktrees)
-    cargo_root = _discover_cargo_root(cwd, cur_wt_root)
-    cargo_rel = (
-        cargo_root.relative_to(cur_wt_root)
-        if cur_wt_root is not None and cargo_root.is_relative_to(cur_wt_root)
-        else Path(".")
-    )
+        chain = cargo_config_chain(cargo_root)
+        wrapper, wrapper_src = _effective_rustc_wrapper(chain)
+        ws_wrapper, ws_wrapper_src = _effective_workspace_wrapper(chain)
+        inc_val, inc_src = _effective_incremental(chain, cargo_root)
+        target_dir, target_src = _effective_target_dir(chain)
+        mirror_info = _effective_crates_mirror(chain)
 
-    chain = cargo_config_chain(cargo_root)
-    wrapper, wrapper_src = _effective_rustc_wrapper(chain)
-    ws_wrapper, ws_wrapper_src = _effective_workspace_wrapper(chain)
-    inc_val, inc_src = _effective_incremental(chain, cargo_root)
-    target_dir, target_src = _effective_target_dir(chain)
-    mirror_info = _effective_crates_mirror(chain)
+        wrapper_entries: list[tuple[str, str, str]] = []
+        if wrapper:
+            kind = "RUSTC_WRAPPER" if wrapper_src == "env RUSTC_WRAPPER" else "build.rustc-wrapper"
+            wrapper_entries.append((wrapper, wrapper_src, kind))
+        if ws_wrapper:
+            kind = (
+                "RUSTC_WORKSPACE_WRAPPER"
+                if ws_wrapper_src == "env RUSTC_WORKSPACE_WRAPPER"
+                else "build.rustc-workspace-wrapper"
+            )
+            wrapper_entries.append((ws_wrapper, ws_wrapper_src, kind))
 
-    def _fmt_src(src: str) -> str:
-        head = src.split(" ")[0]
-        if os.path.isabs(head):
-            show = _disp_path(Path(head), cwd)
-            if show == str(Path(head)):
-                home = str(Path.home())
-                if show.startswith(home + os.sep):
-                    show = "~" + show[len(home) :]
-            return show + src[len(head) :]
-        return src
+        sccache_wrappers = [(w, s, k) for w, s, k in wrapper_entries if _is_sccache(w)]
+        uses_sccache = bool(sccache_wrappers)
+        inc_on = inc_val in ("1", "true")
+        inc_off = inc_val in ("0", "false")
+        inc_from_env = inc_src == "env CARGO_INCREMENTAL" or inc_src.endswith("[env]")
+
+        missing_reported: set[str] = set()
+        active_sccache_bin: str | None = None
+        pre_conflicts: list[str] = []
+        pre_advisories: list[tuple[str, str]] = []
+
+        def _fmt_src(src: str) -> str:
+            head = src.split(" ")[0]
+            if os.path.isabs(head):
+                show = _disp_path(Path(head), cwd)
+                if show == str(Path(head)):
+                    home = str(Path.home())
+                    if show.startswith(home + os.sep):
+                        show = "~" + show[len(home) :]
+                return show + src[len(head) :]
+            return src
+
+        hybrid_noted = False
+        for w, w_src, kind in sccache_wrappers:
+            resolved_bin = _resolve_wrapper_path(w)
+            if not resolved_bin:
+                if w not in missing_reported:
+                    missing_reported.add(w)
+                    pre_conflicts.append(
+                        f"WRAPPER MISSING: {kind} is `{w}` ({_fmt_src(w_src)}) but the binary was not found. "
+                        "Install sccache or disable the wrapper (`cargoy init --profile local-fast --write`)."
+                    )
+            elif active_sccache_bin is None:
+                active_sccache_bin = resolved_bin
+            if inc_on:
+                if inc_from_env:
+                    if w_src.startswith("env "):
+                        hint = (
+                            f"{kind} comes from the environment and overrides project config: "
+                            "unset it in the shell or use the `multi-worktree` profile (CARGO_INCREMENTAL=0)."
+                        )
+                    else:
+                        hint = (
+                            "Fix: run `cargoy init --profile local-fast --write` (writes [build] rustc-wrapper = \"\" to "
+                            "neutralize an inherited wrapper), or use `multi-worktree` (CARGO_INCREMENTAL=0)."
+                        )
+                    pre_conflicts.append(
+                        f"CONFLICT: sccache wrapper `{w}` ({kind}, {_fmt_src(w_src)}) with incremental enabled "
+                        f"(value {inc_val} from {_fmt_src(inc_src)}). sccache refuses incremental builds "
+                        f"(exit 101, zero compiler diagnostics). {hint}"
+                    )
+                elif not hybrid_noted:
+                    hybrid_noted = True
+                    pre_advisories.append(
+                        (
+                            "sccache-hybrid-incremental",
+                            f"sccache (`{w}`) is paired with `{_fmt_src(inc_src)} = true` (hybrid mode: "
+                            "dependency crates are cached by sccache while workspace crates compile incrementally via rustc). "
+                            "Older sccache versions may reject incremental flags; set `CARGO_INCREMENTAL=0` (or use `multi-worktree`) "
+                            "if you also want workspace crates cached across worktrees.",
+                        )
+                    )
+
+        net_offline = os.environ.get("CARGO_NET_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+        sccache_endpoint = os.environ.get("SCCACHE_ENDPOINT", "").strip()
+        mirror_probe_url = ""
+        if mirror_info is not None:
+            raw_m_url = mirror_info[1]
+            cand_url = raw_m_url[len("sparse+") :] if raw_m_url.startswith("sparse+") else raw_m_url
+            if cand_url.startswith(("http://", "https://")) and not net_offline:
+                mirror_probe_url = cand_url
+
+        sccache_fut = (
+            pool.submit(_probe_sccache_stats, active_sccache_bin)
+            if uses_sccache and active_sccache_bin
+            else None
+        )
+        mirror_fut = pool.submit(_probe_endpoint_tcp, mirror_probe_url) if mirror_probe_url else None
+        ep_fut = (
+            pool.submit(_probe_endpoint_tcp, sccache_endpoint)
+            if uses_sccache and active_sccache_bin and sccache_endpoint
+            else None
+        )
+
+        rustc_ver = "missing"
+        if rustc_fut is not None:
+            _, out, _ = rustc_fut.result()
+            rustc_ver = out.strip() or "installed"
+        mirror_probe_res = mirror_fut.result() if mirror_fut is not None else None
+        sccache_probe_res = sccache_fut.result() if sccache_fut is not None else None
+        ep_probe_res = ep_fut.result() if ep_fut is not None else None
 
     workspace_disp = _disp_path(cargo_root / "Cargo.toml", cwd) if cargo_root != cwd else None
     _say(f"[cargoy doctor] platform={os_key}/{arch}")
@@ -1347,19 +1445,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if target_dir:
         _say(f"  target-dir : {target_dir} <- {_fmt_src(target_src)}")
 
-    conflicts: list[str] = []
-    advisories: list[tuple[str, str]] = []
+    conflicts: list[str] = list(pre_conflicts)
+    advisories: list[tuple[str, str]] = list(pre_advisories)
     size_cache: dict[Path, int] = {}
 
     mirror_json: dict[str, Any] | None = None
     if mirror_info is not None:
         m_name, m_url, m_src = mirror_info
-        probe_url = m_url[len("sparse+") :] if m_url.startswith("sparse+") else m_url
-        net_offline = os.environ.get("CARGO_NET_OFFLINE", "").strip().lower() in ("1", "true", "yes")
         m_reachable: bool | None = None
         m_err = ""
-        if probe_url.startswith(("http://", "https://")) and not net_offline:
-            m_reachable, m_err = _probe_endpoint_tcp(probe_url)
+        if mirror_probe_res is not None:
+            m_reachable, m_err = mirror_probe_res
         status_note = ""
         if net_offline:
             status_note = " [offline mode]"
@@ -1433,70 +1529,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 sz_suffix = ""
             _say(f"  target     : {link_word} -> {cur_target_info['resolved']}{sz_suffix}")
 
-    wrapper_entries: list[tuple[str, str, str]] = []
-    if wrapper:
-        kind = "RUSTC_WRAPPER" if wrapper_src == "env RUSTC_WRAPPER" else "build.rustc-wrapper"
-        wrapper_entries.append((wrapper, wrapper_src, kind))
-    if ws_wrapper:
-        kind = (
-            "RUSTC_WORKSPACE_WRAPPER"
-            if ws_wrapper_src == "env RUSTC_WORKSPACE_WRAPPER"
-            else "build.rustc-workspace-wrapper"
-        )
-        wrapper_entries.append((ws_wrapper, ws_wrapper_src, kind))
-
-    sccache_wrappers = [(w, s, k) for w, s, k in wrapper_entries if _is_sccache(w)]
-    uses_sccache = bool(sccache_wrappers)
-    inc_on = inc_val in ("1", "true")
-    inc_off = inc_val in ("0", "false")
-    inc_from_env = inc_src == "env CARGO_INCREMENTAL" or inc_src.endswith("[env]")
-
-    missing_reported: set[str] = set()
-    active_sccache_bin: str | None = None
-    hybrid_noted = False
-    for w, w_src, kind in sccache_wrappers:
-        resolved_bin = _resolve_wrapper_path(w)
-        if not resolved_bin:
-            if w not in missing_reported:
-                missing_reported.add(w)
-                conflicts.append(
-                    f"WRAPPER MISSING: {kind} is `{w}` ({_fmt_src(w_src)}) but the binary was not found. "
-                    "Install sccache or disable the wrapper (`cargoy init --profile local-fast --write`)."
-                )
-        elif active_sccache_bin is None:
-            active_sccache_bin = resolved_bin
-        if inc_on:
-            if inc_from_env:
-                if w_src.startswith("env "):
-                    hint = (
-                        f"{kind} comes from the environment and overrides project config: "
-                        "unset it in the shell or use the `multi-worktree` profile (CARGO_INCREMENTAL=0)."
-                    )
-                else:
-                    hint = (
-                        "Fix: run `cargoy init --profile local-fast --write` (writes [build] rustc-wrapper = \"\" to "
-                        "neutralize an inherited wrapper), or use `multi-worktree` (CARGO_INCREMENTAL=0)."
-                    )
-                conflicts.append(
-                    f"CONFLICT: sccache wrapper `{w}` ({kind}, {_fmt_src(w_src)}) with incremental enabled "
-                    f"(value {inc_val} from {_fmt_src(inc_src)}). sccache refuses incremental builds "
-                    f"(exit 101, zero compiler diagnostics). {hint}"
-                )
-            elif not hybrid_noted:
-                hybrid_noted = True
-                advisories.append(
-                    (
-                        "sccache-hybrid-incremental",
-                        f"sccache (`{w}`) is paired with `{_fmt_src(inc_src)} = true` (hybrid mode: "
-                        "dependency crates are cached by sccache while workspace crates compile incrementally via rustc). "
-                        "Older sccache versions may reject incremental flags; set `CARGO_INCREMENTAL=0` (or use `multi-worktree`) "
-                        "if you also want workspace crates cached across worktrees.",
-                    )
-                )
-
     sccache_json: dict[str, Any] | None = None
-    if uses_sccache and active_sccache_bin:
-        probe = _probe_sccache_stats(active_sccache_bin)
+    if uses_sccache and active_sccache_bin and sccache_probe_res is not None:
+        probe = sccache_probe_res
         if probe.get("ok"):
             hits = int(probe["hits"])
             misses = int(probe["misses"])
@@ -1561,6 +1596,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                         "backend (e.g. `SCCACHE_ENDPOINT`).",
                     )
                 )
+            if len(levels) >= 2:
+                for lv in levels[1:]:
+                    lv_hits = int(lv.get("hits") or 0)
+                    lv_misses = int(lv.get("misses") or 0)
+                    if lv_hits == 0 and lv_misses >= 20:
+                        advisories.append(
+                            (
+                                "sccache-l1-zero-hit",
+                                f"sccache remote level `{lv['name']}` had 0 hits across {lv_misses} misses; "
+                                "check remote bucket prefix, `SCCACHE_MULTILEVEL_CHAIN` ordering, or cross-machine rustc/flag consistency.",
+                            )
+                        )
             if _sccache_s3_credentials_missing(probe["location"], levels):
                 advisories.append(
                     (
@@ -1598,18 +1645,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
             sccache_json = {"bin": active_sccache_bin, "error": probe.get("error", "unknown error")}
 
-        endpoint = os.environ.get("SCCACHE_ENDPOINT", "").strip()
-        if endpoint:
-            ep_ok, ep_err = _probe_endpoint_tcp(endpoint)
+        if sccache_endpoint and ep_probe_res is not None:
+            ep_ok, ep_err = ep_probe_res
             if sccache_json is None:
                 sccache_json = {"bin": active_sccache_bin}
-            sccache_json["endpoint"] = endpoint
+            sccache_json["endpoint"] = sccache_endpoint
             sccache_json["endpoint_reachable"] = ep_ok
             if not ep_ok:
                 advisories.append(
                     (
                         "sccache-endpoint",
-                        f"sccache remote endpoint `{endpoint}` is unreachable ({ep_err}); "
+                        f"sccache remote endpoint `{sccache_endpoint}` is unreachable ({ep_err}); "
                         "remote cache misses/timeouts may slow builds.",
                     )
                 )
@@ -1991,7 +2037,7 @@ SETUP_BLOCK = f"""{SETUP_START}
 - Use `cargoy clippy --all-targets`, `cargoy test` (add `--no-run` for compile-only), or `cargoy nextest` for the same treatment. Pass `--timeout SECONDS` on long builds to flush partial diagnostics on timeout or interrupt, and `--include-warnings` only after errors reach 0. `cargoy check --format json` emits `schema: "cargoy.check/1"`.
 - Trust the exit code and `ok` field: `FAIL` with `[cargo stderr]` means cargo itself failed (bad manifest, sccache wrapper refusal, build script) even when no compiler diagnostics were parsed.
 - Run `cargoy doctor` to audit effective Cargo config (global vs project sccache/incremental conflicts, endpoint reachability, `[profile.dev]` bloat, linker/OS mismatch, shared `CARGO_TARGET_DIR`, outdated setup block — verify with `cargoy setup --check`). Apply its fix hint, e.g. `cargoy init --profile local-fast --write` (single repo) or `cargoy init --profile multi-worktree --write` (parallel git worktrees with sccache).
-- Never share one `CARGO_TARGET_DIR` across parallel worktree agents; keep per-worktree `target/` and run `cargoy gc --apply` (add `--merged` for clean merged worktrees, `--sweep-build-hashes` for stale Cargo 1.100 per-crate build hashes, `--sweep-incremental` for unused incremental dirs under sccache) to reclaim space.
+- Never share one `CARGO_TARGET_DIR` across parallel worktree agents; keep per-worktree `target/` and run `cargoy gc --apply` (add `--merged` for clean merged worktrees, `--remove-merged-worktrees` to remove clean merged worktrees themselves, `--sweep-build-hashes` / `--superseded` for Cargo 1.100 per-unit build hashes, `--sweep-incremental` for unused incremental dirs under sccache, `--scan-root` / `--all` across repos) to reclaim space.
 - Full workflow: https://github.com/lengyuqu/cargoy/blob/main/SKILL.md
 {SETUP_END}
 """
@@ -2984,13 +3030,59 @@ def _is_worktree_dirty(wt_path: Path) -> bool | None:
     return bool(out.strip())
 
 
+def _detect_hash_unit_key(crate_name: str, h_path: Path) -> str:
+    """Derive a per-compilation-unit grouping key from `<hash>/out/` artifact filenames."""
+    out_dir = h_path / "out"
+    if not out_dir.is_dir() or _is_link_or_junction(out_dir):
+        return crate_name
+    h_hex = h_path.name
+    pat = re.compile(r"^(.+)-" + re.escape(h_hex) + r"(?:(\.[^.]+.*)|$)")
+    stems_bin: list[str] = []
+    stems_rlib: list[str] = []
+    stems_rmeta: list[str] = []
+    stems_d: list[str] = []
+    try:
+        with os.scandir(out_dir) as it:
+            for entry in it:
+                m = pat.match(entry.name)
+                if not m:
+                    continue
+                raw_stem = m.group(1)
+                suffix = m.group(2) or ""
+                if suffix == "" or suffix == ".exe" or suffix.endswith(".rcgu.o"):
+                    stems_bin.append(raw_stem)
+                elif suffix in (".rlib", ".so", ".dylib", ".a") and raw_stem.startswith("lib"):
+                    stems_rlib.append(raw_stem[3:])
+                elif suffix in (".dll", ".lib"):
+                    stems_rlib.append(raw_stem)
+                elif suffix == ".rmeta":
+                    stem = raw_stem[3:] if raw_stem.startswith("lib") else raw_stem
+                    stems_rmeta.append(stem)
+                elif suffix == ".d":
+                    stems_d.append(raw_stem)
+    except OSError:
+        return crate_name
+
+    if stems_bin:
+        return f"bin:{min(stems_bin)}"
+    if stems_rlib:
+        return f"rlib:{min(stems_rlib)}"
+    if stems_rmeta:
+        return f"rmeta:{min(stems_rmeta)}"
+    if stems_d:
+        return f"unit:{min(stems_d)}"
+    return crate_name
+
+
 def _scan_stale_build_hashes(
-    target_dir: Path, stale_before: float
+    target_dir: Path, stale_before: float, *, include_superseded: bool = False
 ) -> list[tuple[str, str, Path, int, float]]:
     """Scan Cargo 1.100 per-crate build hash dirs (`target/<profile>/build/<crate>/<16hex>`).
 
-    Always keeps the newest hash directory per crate (even when all are older than `stale_before`)
-    and ignores legacy `<crate>-<16hex>` directories as well as symlinks.
+    Groups hashes per compilation unit within each crate so sibling test/bin targets in the
+    same crate do not evict one another. When `include_superseded=True`, prunes older hashes
+    for any unit with >1 version regardless of `stale_before`, always keeping the newest
+    hash per unit. Ignores legacy `<crate>-<16hex>` directories as well as symlinks.
     Returns list of (profile_name, crate_name, hash_dir, size_bytes, age_days).
     """
     if not target_dir.is_dir() or _is_link_or_junction(target_dir):
@@ -3052,24 +3144,45 @@ def _scan_stale_build_hashes(
             if len(hash_dirs) <= 1:
                 continue
 
-            scanned: list[tuple[bool, Path, int, float]] = []
-            any_active = False
+            unit_groups: dict[str, list[Path]] = {}
             for h_path in hash_dirs:
-                is_stale, sz, latest = dir_stale_scan(h_path, stale_before)
-                if not is_stale:
-                    any_active = True
-                scanned.append((is_stale, h_path, sz, latest))
+                unit_key = _detect_hash_unit_key(crate_entry.name, h_path)
+                unit_groups.setdefault(unit_key, []).append(h_path)
 
-            stale_items = [item for item in scanned if item[0]]
-            if not stale_items:
-                continue
-            if not any_active and len(stale_items) == len(hash_dirs):
-                newest = max(stale_items, key=lambda item: item[3])
-                stale_items = [item for item in stale_items if item[1] != newest[1]]
+            for group in unit_groups.values():
+                if len(group) <= 1:
+                    continue
+                if include_superseded:
+                    measured: list[tuple[Path, int, float]] = []
+                    for h_path in group:
+                        sz, latest = dir_stats(h_path)
+                        measured.append((h_path, sz, latest))
+                    newest = max(measured, key=lambda item: (item[2], item[0].name))
+                    for h_path, sz, latest in measured:
+                        if h_path == newest[0]:
+                            continue
+                        age_days = (now - latest) / 86400.0 if latest else float("inf")
+                        results.append((prof_entry.name, crate_entry.name, h_path, sz, age_days))
+                    continue
 
-            for _, h_path, sz, latest in stale_items:
-                age_days = (now - latest) / 86400.0 if latest else float("inf")
-                results.append((prof_entry.name, crate_entry.name, h_path, sz, age_days))
+                scanned: list[tuple[bool, Path, int, float]] = []
+                any_active = False
+                for h_path in group:
+                    is_stale, sz, latest = dir_stale_scan(h_path, stale_before)
+                    if not is_stale:
+                        any_active = True
+                    scanned.append((is_stale, h_path, sz, latest))
+
+                stale_items = [item for item in scanned if item[0]]
+                if not stale_items:
+                    continue
+                if not any_active and len(stale_items) == len(group):
+                    newest = max(stale_items, key=lambda item: (item[3], item[1].name))
+                    stale_items = [item for item in stale_items if item[1] != newest[1]]
+
+                for _, h_path, sz, latest in stale_items:
+                    age_days = (now - latest) / 86400.0 if latest else float("inf")
+                    results.append((prof_entry.name, crate_entry.name, h_path, sz, age_days))
 
     results.sort(key=lambda r: (-r[3], r[0], r[1], str(r[2])))
     return results
@@ -3111,6 +3224,129 @@ def _scan_stale_incremental_dirs(target_dir: Path) -> list[tuple[str, Path, int]
     return results
 
 
+def _nearest_existing_dir(path: Path) -> Path | None:
+    cur = path
+    while True:
+        try:
+            if cur.exists() and not _is_link_or_junction(cur):
+                return cur
+        except OSError:
+            pass
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def _measure_volumes_free(paths: list[Path]) -> dict[int, tuple[Path, int]]:
+    """Snapshot free bytes per unique filesystem device (`st_dev`) covering `paths`."""
+    volumes: dict[int, tuple[Path, int]] = {}
+    for p in paths:
+        anchor = _nearest_existing_dir(p)
+        if anchor is None:
+            continue
+        try:
+            dev = anchor.stat().st_dev
+            if dev not in volumes:
+                volumes[dev] = (anchor, shutil.disk_usage(anchor).free)
+        except OSError:
+            continue
+    return volumes
+
+
+def _calc_actual_disk_freed(before: dict[int, tuple[Path, int]]) -> int | None:
+    """Compute actual physical disk space freed across previously snapshotted filesystems."""
+    if not before:
+        return None
+    total_freed = 0
+    measured = False
+    for _, (anchor, free_before) in before.items():
+        target = anchor if anchor.exists() else _nearest_existing_dir(anchor)
+        if target is None:
+            continue
+        try:
+            free_after = shutil.disk_usage(target).free
+            measured = True
+            if free_after > free_before:
+                total_freed += free_after - free_before
+        except OSError:
+            continue
+    return total_freed if measured else None
+
+
+def _discover_repos_under_roots(scan_roots: list[Path], max_depth: int = 3) -> list[Path]:
+    """Discover distinct Rust repository roots under `scan_roots` (BFS up to `max_depth`)."""
+    repos: list[Path] = []
+    seen_main_roots: set[Path] = set()
+    queue: list[tuple[Path, int]] = []
+    for root in scan_roots:
+        if root.is_dir() and not _is_link_or_junction(root):
+            queue.append((root.resolve(), 0))
+
+    while queue:
+        cur, depth = queue.pop(0)
+        has_manifest = (cur / "Cargo.toml").is_file()
+        git_entry = cur / ".git"
+        has_git_dir = git_entry.is_dir() and not _is_link_or_junction(git_entry)
+        has_git_file = git_entry.is_file()
+        if has_git_file:
+            wts = get_git_worktrees(cur)
+            if wts and wts[0].get("path"):
+                main_p = Path(wts[0]["path"]).resolve()
+                if ((main_p / "Cargo.toml").is_file() or (_discover_cargo_root(main_p, main_p) / "Cargo.toml").is_file()) and main_p not in seen_main_roots:
+                    seen_main_roots.add(main_p)
+                    repos.append(main_p)
+            continue
+
+        is_rust_repo = has_manifest or (
+            has_git_dir and (_discover_cargo_root(cur, cur) / "Cargo.toml").is_file()
+        )
+        if is_rust_repo:
+            repo_path = cur.resolve()
+            if has_git_dir or has_manifest:
+                wts = get_git_worktrees(cur)
+                if wts and wts[0].get("path"):
+                    main_p = Path(wts[0]["path"]).resolve()
+                    if (main_p / "Cargo.toml").is_file() or (_discover_cargo_root(main_p, main_p) / "Cargo.toml").is_file():
+                        repo_path = main_p
+            if repo_path not in seen_main_roots:
+                seen_main_roots.add(repo_path)
+                repos.append(repo_path)
+            continue
+
+        if depth >= max_depth:
+            continue
+        try:
+            children = sorted(os.scandir(cur), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in children:
+            if entry.name.startswith(".") or entry.name in _SKIP_SCAN_DIRS:
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            child = Path(entry.path)
+            if _is_junction(child):
+                continue
+            queue.append((child, depth + 1))
+
+    return repos
+
+
+def _can_remove_worktree(wt_path: Path, cwd: Path, cur_wt_root: Path | None) -> bool:
+    if not wt_path.is_dir():
+        return False
+    resolved_wt = wt_path.resolve()
+    if cur_wt_root is not None and resolved_wt == cur_wt_root.resolve():
+        return False
+    resolved_cwd = cwd.resolve()
+    if resolved_cwd == resolved_wt or resolved_cwd.is_relative_to(resolved_wt):
+        return False
+    return True
+
+
 def _prune_hint(prunable_count: int) -> None:
     if prunable_count > 0:
         print(
@@ -3119,9 +3355,15 @@ def _prune_hint(prunable_count: int) -> None:
         )
 
 
-def cmd_gc(args: argparse.Namespace) -> int:
-    cwd = Path(args.dir).resolve()
-    user_cfg = _load_user_config()
+def _run_gc_single(
+    repo_dir: Path,
+    args: argparse.Namespace,
+    user_cfg: dict[str, Any],
+    *,
+    emit: bool = True,
+    measure_disk: bool = True,
+) -> dict[str, Any]:
+    cwd = repo_dir.resolve()
     worktrees = get_git_worktrees(cwd)
     cur_wt_root = _find_current_worktree_root(cwd, worktrees)
     cargo_root = _discover_cargo_root(cwd, cur_wt_root)
@@ -3131,12 +3373,12 @@ def cmd_gc(args: argparse.Namespace) -> int:
         else Path(".")
     )
     allowed_roots = _merge_allowed_symlink_roots(getattr(args, "follow_symlinks_under", None), user_cfg)
-    include_merged = bool(getattr(args, "merged", False))
+    remove_merged_wt = bool(getattr(args, "remove_merged_worktrees", False))
+    include_merged = bool(getattr(args, "merged", False)) or remove_merged_wt
     show_sizes = bool(getattr(args, "sizes", False))
-    sweep_hashes = bool(getattr(args, "sweep_build_hashes", False))
+    sweep_superseded = bool(getattr(args, "superseded", False))
+    sweep_hashes = bool(getattr(args, "sweep_build_hashes", False)) or sweep_superseded
     sweep_inc = bool(getattr(args, "sweep_incremental", False))
-    out_fmt = getattr(args, "format", "text")
-    is_json = out_fmt == "json"
     raw_stale = getattr(args, "stale_days", None)
     stale_days = (
         float(raw_stale)
@@ -3145,7 +3387,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
     )
 
     def _say(line: str) -> None:
-        if not is_json:
+        if emit:
             print(line)
 
     now = time.time()
@@ -3154,6 +3396,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     # Candidate tuple: (display_path, delete_dir_path, is_symlink, branch, size_bytes, age_days)
     raw_candidates: list[tuple[Path, Path, bool, str, int, float]] = []
+    rm_wt_candidates: list[tuple[Path, str]] = []
     prunable: list[dict[str, str]] = []
     has_secondary_targets = False
     wt_records: list[dict[str, Any]] = []
@@ -3197,16 +3440,54 @@ def cmd_gc(args: argparse.Namespace) -> int:
         mode_bits = [f"stale threshold: {stale_days}d"]
         if include_merged:
             mode_bits.append("merged=on")
+        if sweep_superseded:
+            mode_bits.append("superseded=on")
         _say(f"[cargoy gc] Scanning {len(worktrees)} worktrees ({', '.join(mode_bits)})...")
         for idx, wt in enumerate(worktrees):
             wt_path = Path(wt["path"])
             t_dir = _worktree_target_path(wt_path, cargo_rel)
             info = _inspect_target_path(t_dir)
             branch = wt.get("branch", "detached").replace("refs/heads/", "")
-            if not info["present"]:
-                continue
             is_main = idx == 0
             is_prunable = wt.get("prunable") == "true"
+            if not info["present"]:
+                if remove_merged_wt and not is_main and not is_prunable and _is_worktree_merged(cwd, wt, main_ref):
+                    dirty = _is_worktree_dirty(wt_path)
+                    if dirty is True:
+                        _say(f"  [DIRTY ] {branch:<22} {'skip':>8}  {wt_path} (merged, uncommitted changes — skipped)")
+                        wt_records.append(
+                            {
+                                "branch": branch,
+                                "path": str(wt_path),
+                                "target_path": str(t_dir),
+                                "resolved": None,
+                                "status": "dirty",
+                                "size_bytes": None,
+                                "age_days": None,
+                                "selected": False,
+                                "remove_worktree": False,
+                            }
+                        )
+                    elif dirty is False:
+                        if _can_remove_worktree(wt_path, cwd, cur_wt_root):
+                            _say(f"  [RM-WT ] {branch:<22} {'remove':>8}  {wt_path} (merged, clean — worktree will be removed)")
+                            rm_wt_candidates.append((wt_path, branch))
+                            wt_records.append(
+                                {
+                                    "branch": branch,
+                                    "path": str(wt_path),
+                                    "target_path": str(t_dir),
+                                    "resolved": None,
+                                    "status": "merged",
+                                    "size_bytes": 0,
+                                    "age_days": None,
+                                    "selected": False,
+                                    "remove_worktree": True,
+                                }
+                            )
+                        else:
+                            _say(f"  [KEPT  ] {branch:<22} {'skip':>8}  {wt_path} (contains current working directory)")
+                continue
             if not is_main:
                 has_secondary_targets = True
             if info["broken"]:
@@ -3297,6 +3578,15 @@ def cmd_gc(args: argparse.Namespace) -> int:
                     f"  [SHARED] {branch:<22} {'skip':>8}  {loc_str} "
                     "(shared with main/another worktree; skipped)"
                 )
+                will_rm_shared_wt = (
+                    remove_merged_wt
+                    and not is_prunable
+                    and _is_worktree_merged(cwd, wt, main_ref)
+                    and (_is_worktree_dirty(wt_path) is False)
+                    and _can_remove_worktree(wt_path, cwd, cur_wt_root)
+                )
+                if will_rm_shared_wt:
+                    rm_wt_candidates.append((wt_path, branch))
                 wt_records.append(
                     {
                         "branch": branch,
@@ -3307,6 +3597,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
                         "size_bytes": None,
                         "age_days": None,
                         "selected": False,
+                        "remove_worktree": will_rm_shared_wt,
                     }
                 )
                 continue
@@ -3357,10 +3648,14 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 if dirty is False:
                     sz, latest = dir_stats(scan_path)
                     age_days = (now - latest) / 86400.0 if latest else float("inf")
-                    _say(f"  [MERGED] {branch:<22} {fmt_bytes(sz):>8}  age={age_days:.1f}d  {loc_str}")
+                    will_rm_wt = remove_merged_wt and _can_remove_worktree(wt_path, cwd, cur_wt_root)
+                    rm_note = " (will also remove worktree)" if will_rm_wt else ""
+                    _say(f"  [MERGED] {branch:<22} {fmt_bytes(sz):>8}  age={age_days:.1f}d  {loc_str}{rm_note}")
                     if resolved is not None:
                         queued_resolved.add(resolved)
                         raw_candidates.append((t_dir, resolved, is_sym, branch, sz, age_days))
+                    if will_rm_wt:
+                        rm_wt_candidates.append((wt_path, branch))
                     wt_records.append(
                         {
                             "branch": branch,
@@ -3371,6 +3666,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
                             "size_bytes": sz,
                             "age_days": round(age_days, 2) if age_days != float("inf") else None,
                             "selected": resolved is not None,
+                            "remove_worktree": will_rm_wt,
                         }
                     )
                     continue
@@ -3419,7 +3715,9 @@ def cmd_gc(args: argparse.Namespace) -> int:
     hash_candidates: list[tuple[str, Path, str, str, Path, int, float]] = []
     if sweep_hashes:
         for wt_label, scan_target in retained_targets:
-            found_hashes = _scan_stale_build_hashes(scan_target, stale_before)
+            found_hashes = _scan_stale_build_hashes(
+                scan_target, stale_before, include_superseded=sweep_superseded
+            )
             for prof, crate, h_path, sz, age_days in found_hashes:
                 hash_candidates.append((wt_label, scan_target, prof, crate, h_path, sz, age_days))
         if hash_candidates:
@@ -3428,17 +3726,19 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 by_crate.setdefault((prof, crate), []).append(sz)
             total_h_sz = sum(h[5] for h in hash_candidates)
             targets_hit = len({h[1] for h in hash_candidates})
+            kind_word = "superseded/stale" if sweep_superseded else "stale"
             _say(
-                f"[cargoy gc] Build-hash sweep across {targets_hit} target(s): {len(hash_candidates)} stale hash dir(s), "
-                f"{fmt_bytes(total_h_sz)} across {len(by_crate)} crate(s) (newest hash per crate kept):"
+                f"[cargoy gc] Build-hash sweep across {targets_hit} target(s): {len(hash_candidates)} {kind_word} hash dir(s), "
+                f"{fmt_bytes(total_h_sz)} across {len(by_crate)} crate(s) (newest hash per unit kept):"
             )
             ranked = sorted(by_crate.items(), key=lambda kv: -sum(kv[1]))
             for (prof, crate), sizes in ranked[:10]:
-                _say(f"  [HASH  ] {prof}/build/{crate:<22} {fmt_bytes(sum(sizes)):>8}  ({len(sizes)} stale hash(es))")
+                _say(f"  [HASH  ] {prof}/build/{crate:<22} {fmt_bytes(sum(sizes)):>8}  ({len(sizes)} {kind_word} hash(es))")
             if len(ranked) > 10:
                 _say(f"  ... (+{len(ranked) - 10} more crate(s))")
         elif retained_targets:
-            _say(f"[cargoy gc] Build-hash sweep: no stale per-crate build hashes older than {stale_days}d.")
+            msg_suffix = " (including superseded)" if sweep_superseded else f" older than {stale_days}d"
+            _say(f"[cargoy gc] Build-hash sweep: no stale per-unit build hashes{msg_suffix}.")
 
     inc_candidates: list[tuple[str, str, Path, int]] = []
     inc_skipped_reason: str | None = None
@@ -3477,14 +3777,22 @@ def cmd_gc(args: argparse.Namespace) -> int:
         + sum(ic[3] for ic in inc_candidates)
     )
 
-    def _emit_gc_json(ok: bool, reclaimed_bytes: int, failed_count: int) -> None:
+    def _build_payload(
+        ok: bool,
+        reclaimed_bytes: int,
+        failed_count: int,
+        actual_freed: int | None,
+        removed_wt_list: list[str],
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema": SCHEMA_GC,
             "ok": ok,
+            "repo": str(cwd),
             "apply": bool(args.apply),
             "stale_days": stale_days,
             "reclaimable_bytes": reclaimable,
             "reclaimed_bytes": reclaimed_bytes,
+            "actual_disk_freed_bytes": actual_freed,
             "failed": failed_count,
             "prunable_count": len(prunable),
             "worktrees": wt_records,
@@ -3508,36 +3816,46 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 }
                 for wt_label, prof, inc_dir, sz in inc_candidates
             ],
+            "removed_worktrees": removed_wt_list,
+            "removed_worktree_count": len(removed_wt_list),
         }
         if inc_skipped_reason:
             payload["incremental_skipped_reason"] = inc_skipped_reason
-        print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        return payload
 
-    if not candidates and not hash_candidates and not inc_candidates:
-        if is_json:
-            _emit_gc_json(True, 0, 0)
-            return 0
-        if worktrees:
+    if not candidates and not hash_candidates and not inc_candidates and not rm_wt_candidates:
+        if emit and worktrees:
             print("[cargoy gc] Nothing stale to clean.")
             if not include_merged and has_secondary_targets:
                 print("[cargoy gc] Tip: pass `--merged` to also reclaim clean worktrees whose branch is already merged.")
             _prune_hint(len(prunable))
-        return 0
+        return _build_payload(True, 0, 0, None, [])
 
     if not args.apply:
-        if is_json:
-            _emit_gc_json(True, 0, 0)
-            return 0
-        parts: list[str] = []
-        if candidates:
-            parts.append(f"{len(candidates)} worktree(s)")
-        if hash_candidates:
-            parts.append(f"{len(hash_candidates)} build-hash dir(s)")
-        if inc_candidates:
-            parts.append(f"{len(inc_candidates)} incremental dir(s)")
-        print(f"\n[cargoy gc] Dry-run: would reclaim {fmt_bytes(reclaimable)} across {' and '.join(parts)}. Pass `--apply` to delete.")
-        _prune_hint(len(prunable))
-        return 0
+        if emit:
+            parts: list[str] = []
+            if candidates:
+                parts.append(f"{len(candidates)} worktree(s)")
+            if hash_candidates:
+                parts.append(f"{len(hash_candidates)} build-hash dir(s)")
+            if inc_candidates:
+                parts.append(f"{len(inc_candidates)} incremental dir(s)")
+            if rm_wt_candidates:
+                parts.append(f"{len(rm_wt_candidates)} worktree dir(s) to remove")
+            print(f"\n[cargoy gc] Dry-run: would reclaim {fmt_bytes(reclaimable)} across {' and '.join(parts)}. Pass `--apply` to delete.")
+            _prune_hint(len(prunable))
+        return _build_payload(True, 0, 0, None, [str(p) for p, _ in rm_wt_candidates])
+
+    vol_before: dict[int, tuple[Path, int]] = {}
+    if measure_disk:
+        measure_paths = (
+            [c[1].parent for c in candidates]
+            + [h[4].parent for h in hash_candidates]
+            + [ic[2].parent for ic in inc_candidates]
+            + [p.parent for p, _ in rm_wt_candidates]
+            + [cwd]
+        )
+        vol_before = _measure_volumes_free(measure_paths)
 
     reclaimed = 0
     failed = 0
@@ -3625,6 +3943,17 @@ def cmd_gc(args: argparse.Namespace) -> int:
     if removed_inc:
         _say(f"  removed {removed_inc} unused incremental dir(s)")
 
+    removed_worktrees: list[str] = []
+    for wt_path, branch in rm_wt_candidates:
+        rc, out, err = run_cmd_capture(["git", "worktree", "remove", str(wt_path)], cwd=cwd)
+        if rc == 0:
+            removed_worktrees.append(str(wt_path))
+            _say(f"  removed worktree {wt_path} ({branch})")
+        else:
+            detail = (err or out).strip().splitlines()
+            _say(f"  FAILED  git worktree remove {wt_path} ({branch}): {detail[0] if detail else f'rc={rc}'}")
+            failed += 1
+
     if getattr(args, "prune", False):
         rc, out, err = run_cmd_capture(["git", "worktree", "prune"], cwd=cwd)
         if rc == 0:
@@ -3633,18 +3962,152 @@ def cmd_gc(args: argparse.Namespace) -> int:
             detail = (err or out).strip().splitlines()
             _say(f"[cargoy gc] WARN: `git worktree prune` failed (rc={rc}): {detail[0] if detail else ''}")
             failed += 1
-    elif prunable and not is_json:
+    elif prunable and emit:
         _prune_hint(len(prunable))
 
-    if is_json:
-        _emit_gc_json(failed == 0, reclaimed, failed)
-        return 1 if failed else 0
+    actual_freed = _calc_actual_disk_freed(vol_before) if measure_disk else None
+    if emit:
+        if actual_freed is not None:
+            summary = f"[cargoy gc] Reclaimed {fmt_bytes(reclaimed)} (actual disk freed: {fmt_bytes(actual_freed)})."
+            if sys.platform == "darwin" and reclaimed > 0 and actual_freed < reclaimed * 0.7:
+                summary += " (APFS clones share blocks until all copies are removed)"
+        else:
+            summary = f"[cargoy gc] Reclaimed {fmt_bytes(reclaimed)}."
+        if removed_worktrees:
+            summary += f" Removed {len(removed_worktrees)} merged worktree(s)."
+        if failed:
+            summary += f" {failed} operation(s) failed."
+        print(summary)
 
-    summary = f"[cargoy gc] Reclaimed {fmt_bytes(reclaimed)}."
-    if failed:
-        summary += f" {failed} operation(s) failed."
-    print(summary)
-    return 1 if failed else 0
+    return _build_payload(failed == 0, reclaimed, failed, actual_freed, removed_worktrees)
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    user_cfg = _load_user_config()
+    out_fmt = getattr(args, "format", "text")
+    is_json = out_fmt == "json"
+    cli_scan_roots = getattr(args, "scan_roots", None) or []
+    use_all = bool(getattr(args, "all", False))
+
+    if not cli_scan_roots and not use_all:
+        res = _run_gc_single(
+            Path(args.dir).resolve(),
+            args,
+            user_cfg,
+            emit=not is_json,
+            measure_disk=True,
+        )
+        if is_json:
+            payload = dict(res)
+            payload.pop("repo", None)
+            print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        return 1 if res["failed"] else 0
+
+    raw_roots = list(cli_scan_roots) if cli_scan_roots else list(user_cfg.get("scan_roots") or [])
+    if use_all and not raw_roots:
+        msg = "No `scan_roots` configured in ~/.config/cargoy/config.toml (`[gc] scan_roots = [...]`); pass `--scan-root PATH`."
+        if is_json:
+            print(
+                json.dumps(
+                    {
+                        "schema": SCHEMA_GC,
+                        "ok": False,
+                        "multi_repo": True,
+                        "error": msg,
+                        "repos": [],
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+        else:
+            print(f"[cargoy gc] ERROR: {msg}", file=sys.stderr)
+        return 1
+
+    scan_paths = [Path(p).expanduser().resolve() for p in raw_roots]
+    repos = _discover_repos_under_roots(scan_paths)
+    if not repos:
+        if is_json:
+            print(
+                json.dumps(
+                    {
+                        "schema": SCHEMA_GC,
+                        "ok": True,
+                        "multi_repo": True,
+                        "apply": bool(args.apply),
+                        "reclaimable_bytes": 0,
+                        "reclaimed_bytes": 0,
+                        "actual_disk_freed_bytes": None,
+                        "removed_worktree_count": 0,
+                        "failed": 0,
+                        "repos": [],
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+        else:
+            print("[cargoy gc] No Rust repositories found under scan root(s).")
+        return 0
+
+    allowed_roots = _merge_allowed_symlink_roots(getattr(args, "follow_symlinks_under", None), user_cfg)
+    vol_before = (
+        _measure_volumes_free([r / "target" for r in repos] + repos + allowed_roots)
+        if args.apply
+        else {}
+    )
+
+    repo_results: list[dict[str, Any]] = []
+    for repo in repos:
+        if not is_json:
+            print(f"\n=== {repo} ===")
+        res = _run_gc_single(repo, args, user_cfg, emit=not is_json, measure_disk=False)
+        repo_results.append(res)
+
+    total_reclaimable = sum(r["reclaimable_bytes"] for r in repo_results)
+    total_reclaimed = sum(r["reclaimed_bytes"] for r in repo_results)
+    total_failed = sum(r["failed"] for r in repo_results)
+    total_rm_wt = sum(r["removed_worktree_count"] for r in repo_results)
+    actual_freed = _calc_actual_disk_freed(vol_before) if args.apply else None
+
+    if is_json:
+        print(
+            json.dumps(
+                {
+                    "schema": SCHEMA_GC,
+                    "ok": total_failed == 0,
+                    "multi_repo": True,
+                    "apply": bool(args.apply),
+                    "reclaimable_bytes": total_reclaimable,
+                    "reclaimed_bytes": total_reclaimed,
+                    "actual_disk_freed_bytes": actual_freed,
+                    "removed_worktree_count": total_rm_wt,
+                    "failed": total_failed,
+                    "repos": repo_results,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        )
+    else:
+        if args.apply:
+            msg = f"\n[cargoy gc] Total across {len(repos)} repo(s): reclaimed {fmt_bytes(total_reclaimed)}"
+            if actual_freed is not None:
+                msg += f" (actual disk freed: {fmt_bytes(actual_freed)})"
+                if sys.platform == "darwin" and total_reclaimed > 0 and actual_freed < total_reclaimed * 0.7:
+                    msg += " [APFS clones share blocks until all copies are removed]"
+            if total_rm_wt:
+                msg += f", removed {total_rm_wt} merged worktree(s)"
+            if total_failed:
+                msg += f", {total_failed} operation(s) failed"
+            print(msg + ".")
+        else:
+            msg = f"\n[cargoy gc] Total across {len(repos)} repo(s): dry-run would reclaim {fmt_bytes(total_reclaimable)}"
+            if total_rm_wt:
+                msg += f", {total_rm_wt} worktree dir(s) to remove"
+            print(msg + ". Pass `--apply` to delete.")
+
+    return 1 if total_failed else 0
 
 
 # ---------------------------------------------------------------------------
@@ -3781,12 +4244,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument(
         "--sweep-build-hashes",
         action="store_true",
-        help="Scan Cargo 1.100 per-crate build hash dirs under retained worktree targets (target/<profile>/build/<crate>/<hash>) and prune stale older hashes (keeping newest per crate).",
+        help="Scan Cargo 1.100 per-crate build hash dirs under retained worktree targets (target/<profile>/build/<crate>/<hash>) and prune stale older hashes (keeping newest per unit).",
+    )
+    p_gc.add_argument(
+        "--superseded",
+        action="store_true",
+        help="Implies --sweep-build-hashes; immediately prune older hashes for any compilation unit with >1 hash regardless of --stale-days (keeping newest per unit).",
     )
     p_gc.add_argument(
         "--sweep-incremental",
         action="store_true",
         help="Clean unused target/<profile>/incremental/ directories when sccache is active (and incremental is not explicitly enabled).",
+    )
+    p_gc.add_argument(
+        "--remove-merged-worktrees",
+        action="store_true",
+        help="Implies --merged; with --apply, also remove clean merged secondary worktree directories via `git worktree remove` (never --force, never main or cwd's worktree).",
+    )
+    p_gc.add_argument(
+        "--scan-root",
+        action="append",
+        dest="scan_roots",
+        default=None,
+        help="Discover and run gc across all Rust repositories under PATH (repeatable).",
+    )
+    p_gc.add_argument(
+        "--all",
+        action="store_true",
+        help="Discover and run gc across all Rust repositories under `[gc] scan_roots` in ~/.config/cargoy/config.toml.",
     )
     p_gc.add_argument(
         "--follow-symlinks-under",

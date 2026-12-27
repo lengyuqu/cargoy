@@ -6,7 +6,7 @@
 
 Cargo 本身非常擅长构建 Rust，而 `cargoy` 专注补上它缺失的那一层：**可解释性**、**安全默认配置** 与 **worktree 磁盘治理**——不替代 Cargo、不重写 `rustc`、也不常驻构建守护进程。
 
-> 状态：**早期 MVP（0.6.1）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）单二进制分发已在计划中。
+> 状态：**早期 MVP（0.7.0）**。当前为 Python 参考实现，单文件、零 pip 依赖。公开接口很小，1.0 之前可能调整。真实仓库基准测试与编译型（Rust）单二进制分发已在计划中。
 
 ## 为什么需要它（`cargo why?`）
 
@@ -16,11 +16,11 @@ Cargo 本身非常擅长构建 Rust，而 `cargoy` 专注补上它缺失的那�
 
 2. **为什么 `sccache` 直接 exit 101 / 缓存总不命中 / 构建越来越慢？**
    `sccache` 拒绝 `CARGO_INCREMENTAL=1`（exit 101 且没有任何编译器诊断），各平台链接器不同（`mold` 仅限 Linux），版本管理器 shim 每次多花启动开销，未调优的 `[profile.dev]` 会让 `target/` 急剧膨胀。
-   → **`cargoy doctor`**：按 Cargo 实际合并顺序（项目 → 祖先目录 → `$CARGO_HOME/config.toml` → 环境变量）审计**生效后**的配置，探活 `sccache` 统计、`SCCACHE_ENDPOINT` TCP 连通性与 L0 本地缓存占用率（`>= 90%` 预警），识别 `mise`/`asdf`/`rtx`/`vfox` shim、开启 `sccache` 时残留的 `target/debug/incremental/`、缺失的 `[profile.dev]` 优化，以及过期的 `cargoy setup` 受管块。
+   → **`cargoy doctor`**：按 Cargo 实际合并顺序（项目 → 祖先目录 → `$CARGO_HOME/config.toml` → 环境变量）审计**生效后**的配置，并发执行 `rustc`/镜像/`sccache` 探活，检测 `SCCACHE_ENDPOINT` TCP 连通性、L0 本地缓存占用率（`>= 90%` 预警）与远端 L1 零命中异常（`[sccache-l1-zero-hit]`），识别 `mise`/`asdf`/`rtx`/`vfox`/`scoop` shim、开启 `sccache` 时残留的 `target/debug/incremental/`、缺失的 `[profile.dev]` 优化，以及过期的 `cargoy setup` 受管块。
 
 3. **为什么几个 worktree 下来硬盘瞬间少了几百 GB？**
-   并发 AI Agent 会在每个 worktree 留下数 GB 的 `target/`，Cargo 1.100 还会按 crate 累积 `build/<crate>/<hash>`，而硬链接会让常规统计虚高。
-   → **`cargoy gc`**：按 inode 对硬链接去重，默认跳过耗时巨大的 `MAIN` 全盘扫描（传 `--sizes` 统计），支持清理超过阈值的次级 worktree（`--stale-days`）或已合并且干净的 worktree（`--merged`，有未提交改动的标为 `[DIRTY ]` 并跳过），支持清理 Cargo 1.100 遗留的 per-crate 构建哈希（`--sweep-build-hashes`，每个 crate 始终保留最新一份），安全跳过断链（`[BROKEN]`），并通过 `--follow-symlinks-under` 白名单支持外置 `target/` 软链。
+   并发 AI Agent 会在每个 worktree 留下数 GB 的 `target/`，Cargo 1.100 会按编译单元累积 `build/<crate>/<hash>`，而硬链接与 APFS 克隆会让常规统计虚高。
+   → **`cargoy gc`**：按 inode 对硬链接去重并回报真实释放的物理磁盘空间，默认跳过耗时巨大的 `MAIN` 全盘扫描（传 `--sizes` 统计），支持清理过期（`--stale-days`）或已合并且干净（`--merged`，脏工作区标为 `[DIRTY ]` 保护；可选 `--remove-merged-worktrees` 一并清理 worktree 目录），按**编译单元**清理 Cargo 1.100 旧构建哈希（`--sweep-build-hashes` 或无视天数立清被替代版本的 `--superseded`，每个编译单元始终保留最新一份），清理未使用的 `incremental/`（`--sweep-incremental`），支持 `--scan-root` / `--all` 多仓聚合扫描，安全跳过断链（`[BROKEN]`），并通过 `--follow-symlinks-under` 白名单支持外置 `target/` 软链。
 
 4. **为什么单仓、多 worktree 与不同系统的 Cargo 配置总是打架？**
    多 Agent 共用同一个 `CARGO_TARGET_DIR` 会触发 Cargo 文件锁竞争，而全局 `sccache` 又会让本地增量编辑直接报错。
@@ -78,13 +78,13 @@ cargoy gc --merged                         # 预演清理过期及已合并且�
 | `cargoy test ...` | 运行 `cargo test`，末尾追加精简的 libtest 摘要（失败项 + `test result:` 行） |
 | `cargoy test --no-run` | 仅编译测试 |
 | `cargoy nextest ...` | 运行 `cargo nextest run`，默认注入 `--status-level=fail` 并结构化提取失败/慢测试/超时详情（超时或中断也保留摘要，需安装 `cargo-nextest`） |
-| `cargoy doctor [--sizes] [--format text\|json]` | 自动发现子目录 workspace（如 `src-tauri/Cargo.toml`），审计生效配置（含 `[build] incremental` 与 `sccache` 混合模式）、wrapper/incremental 冲突、断链 `target/` 软链与 Windows NTFS Junction、自定义 crates.io 镜像 TCP 连通性、`sccache` 多级缓存健康/默认 L0 占用率/S3 凭据/非缓存计数与 `SCCACHE_ENDPOINT` TCP 连通性、版本管理器 shim（`mise`/`asdf`/`rtx`/`vfox`/`scoop`，覆盖 `rustc`/`cargo`/`cargo-nextest`/`sccache`）、`rustup` 失效默认工具链、残留 `target/debug/incremental/` 与缺失或部分缺失的 `[profile.dev]` / `[profile.dev.package."*"]` 优化、`cargoy setup` 受管块版本漂移、Windows 卷类型（NTFS/ReFS）与 `LongPathsEnabled`、链接器/平台不匹配与 worktree（`--format json` 输出 `cargoy.doctor/1`；传 `--sizes` 统计递归 target 体积） |
+| `cargoy doctor [--sizes] [--format text\|json]` | 自动发现子目录 workspace（如 `src-tauri/Cargo.toml`），审计生效配置（含 `[build] incremental` 与 `sccache` 混合模式），并发执行 `rustc`/镜像/`sccache` 探活，检查 wrapper/incremental 冲突、断链 `target/` 软链与 Windows NTFS Junction、自定义 crates.io 镜像 TCP 连通性、`sccache` 多级缓存健康/默认 L0 占用率/远端 L1 零命中异常/S3 凭据/非缓存计数与 `SCCACHE_ENDPOINT` TCP 连通性、版本管理器 shim（`mise`/`asdf`/`rtx`/`vfox`/`scoop`，覆盖 `rustc`/`cargo`/`cargo-nextest`/`sccache`）、`rustup` 失效默认工具链、残留 `target/debug/incremental/` 与缺失或部分缺失的 `[profile.dev]` / `[profile.dev.package."*"]` 优化、`cargoy setup` 受管块版本漂移、Windows 卷类型（NTFS/ReFS）与 `LongPathsEnabled`、链接器/平台不匹配与 worktree（`--format json` 输出 `cargoy.doctor/1`；传 `--sizes` 统计递归 target 体积） |
 | `cargoy init --profile local-fast [--linker auto\|default\|lld-link\|rust-lld\|mold\|lld] --write` | 增量 ON、`[build] rustc-wrapper = ""`（中和继承来的全局 sccache）、平台自适应链接器（Windows MSVC 默认保守保留 `link.exe`，可按需 `--linker lld-link`/`rust-lld`）、`debug = "line-tables-only"` |
 | `cargoy init --profile multi-worktree [--linker ...] --write` | `rustc-wrapper = "sccache"`（从 PATH 解析）、`CARGO_INCREMENTAL = "0"`、按 worktree 隔离 `target/` |
 | `cargoy setup [--check] [--dry-run] [--file PATH]` | 检查/创建/追加/更新已有的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.github/copilot-instructions.md` 中的受管 `<!-- cargoy:managed:start/end -->` 规则块（都不存在时创建 `AGENTS.md`）；块外用户文本保持不变 |
-| `cargoy gc [--apply] [--merged] [--sweep-build-hashes] [--sweep-incremental] [--sizes] [--stale-days N] [--follow-symlinks-under PATH] [--format text\|json] [--prune]` | 预演/删除根或子目录 workspace 下陈旧或已合并且干净（`--merged`）的次级 worktree `target/`、保留 worktree 下 Cargo 1.100 遗留的 per-crate `build/<crate>/<hash>` 缓存目录（`--sweep-build-hashes`，每个 crate 保留最新 hash），以及 sccache 启用且未开启增量时未使用的 `target/<profile>/incremental/`（`--sweep-incremental`）；按 inode 对硬链接去重；默认跳过 `MAIN` 递归扫描（传 `--sizes` 统计）；活跃树短路；断链软链与 Windows NTFS Junction 标记 `[BROKEN]` 且永不删除；软链/Junction 白名单支持 `--follow-symlinks-under`、`CARGOY_FOLLOW_SYMLINKS_UNDER` 或用户配置；Windows 删除自动处理只读属性与超长路径；`--format json` 输出 `cargoy.gc/1`；`--apply --prune` 同时执行 `git worktree prune` |
+| `cargoy gc [--apply] [--merged] [--remove-merged-worktrees] [--sweep-build-hashes] [--superseded] [--sweep-incremental] [--scan-root PATH] [--all] [--sizes] [--stale-days N] [--follow-symlinks-under PATH] [--format text\|json] [--prune]` | 预演/删除根或子目录 workspace 下陈旧或已合并且干净（`--merged`）的次级 worktree `target/`（传 `--remove-merged-worktrees` 可一并移除干净的已合并 worktree 目录）、保留 worktree 下 Cargo 1.100 按编译单元分组的 `build/<crate>/<hash>` 旧哈希（`--sweep-build-hashes` 按天清理，或 `--superseded` 无视天数立清被替代旧版本，每个编译单元保留最新 1 份），以及 sccache 启用且未开启增量时未使用的 `target/<profile>/incremental/`（`--sweep-incremental`）；支持 `--scan-root PATH` 或 `--all`（`[gc] scan_roots`）多仓聚合清理；按 inode 对硬链接去重并汇报 `actual_disk_freed_bytes`（识别 APFS 克隆共块）；默认跳过 `MAIN` 递归扫描（传 `--sizes` 统计）；断链标记 `[BROKEN]` 且永不删除；`--format json` 输出 `cargoy.gc/1`；`--apply --prune` 同时执行 `git worktree prune` |
 
-可选用户级默认配置位于 `~/.config/cargoy/config.toml`（Windows 下不存在时自动回退到 `%APPDATA%\cargoy\config.toml`，或通过 `$CARGOY_CONFIG` 指定、设为空字符串可禁用）：`[gc]` 支持 `follow_symlinks_under` 与 `stale_days`；`[doctor]` 支持 `ignore_advisories`（对应 `doctor` 输出的 `[code]` 标签）。CLI 参数优先级始终最高。
+可选用户级默认配置位于 `~/.config/cargoy/config.toml`（Windows 下不存在时自动回退到 `%APPDATA%\cargoy\config.toml`，或通过 `$CARGOY_CONFIG` 指定、设为空字符串可禁用）：`[gc]` 支持 `follow_symlinks_under`、`scan_roots`（供 `--all` 使用）与 `stale_days`；`[doctor]` 支持 `ignore_advisories`（对应 `doctor` 输出的 `[code]` 标签）。CLI 参数优先级始终最高。
 
 `init --write` 遇到非 cargoy 生成的 `.cargo/config.toml` 会拒绝覆盖，需显式加 `--force`。备份不会覆盖旧备份：第一份叫 `config.toml.bak`，之后使用带时间戳的文件名。
 
@@ -124,7 +124,7 @@ cargoy gc --merged                         # 预演清理过期及已合并且�
 ## 已知局限
 
 - MVP 为 Python 参考实现，要求 Python 3.11+；`bench/` 中热缓存额外开销约 75 ms/次（主要是解释器启动），编译型 Rust 二进制已在计划中。
-- `--sweep-build-hashes` 针对 Cargo 1.100+ 的 per-crate `target/<profile>/build/<crate>/<16hex>` 布局；旧版 Cargo（`<1.100`）的 `deps/`/`.fingerprint/` 以及交叉编译 `target/<triple>/<profile>` 暂未纳入清扫。
+- `--sweep-build-hashes` / `--superseded` 针对 Cargo 1.100+ 的 `target/<profile>/build/<crate>/<16hex>` 布局（按编译单元分组）；旧版 Cargo（`<1.100`）的 `deps/`/`.fingerprint/` 以及交叉编译 `target/<triple>/<profile>` 暂未纳入清扫。
 - 子目录 workspace 自动发现仅向下探测 `--dir` 下一级目录（以及当前 git worktree 内向上父目录）；更深层的 monorepo 需显式传 `--dir` 或 `--manifest-path`。
 - 压缩与级联折叠采用启发式规则并刻意保守；更重视完整性而非简洁时可加 `--no-cascade-fold`。
 - `doctor` 使用 `tomllib` 解析 Cargo 配置链；Python < 3.11 时配置审计会静默降级。

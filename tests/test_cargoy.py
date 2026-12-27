@@ -1798,5 +1798,207 @@ class WindowsAndHybridOptimizationsTests(unittest.TestCase):
             self.assertFalse(cargoy._is_link_or_junction(junc))
 
 
+class V07MultiRepoUnitHashAndDoctorTests(unittest.TestCase):
+    @staticmethod
+    def _set_tree_mtime(path: Path, ts: float) -> None:
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in dirs + files:
+                os.utime(os.path.join(root, name), (ts, ts))
+        os.utime(path, (ts, ts))
+
+    def test_scan_stale_build_hashes_per_unit_and_superseded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            build = target / "debug" / "build" / "rg-http"
+            alpha_old = build / "0000000000000001"
+            alpha_new = build / "0000000000000002"
+            beta_only = build / "0000000000000003"
+
+            for h_dir, stem, size in (
+                (alpha_old, "alpha", 100),
+                (alpha_new, "alpha", 80),
+                (beta_only, "beta", 60),
+            ):
+                out_dir = h_dir / "out"
+                out_dir.mkdir(parents=True)
+                (out_dir / f"{stem}-{h_dir.name}").write_bytes(b"x" * size)
+
+            now = time.time()
+            # All 3 hashes are stale (>3d), yet beta has only 1 hash so it MUST stay protected.
+            self._set_tree_mtime(alpha_old, now - 10 * 86400)
+            self._set_tree_mtime(alpha_new, now - 5 * 86400)
+            self._set_tree_mtime(beta_only, now - 8 * 86400)
+
+            res_stale = cargoy._scan_stale_build_hashes(target, now - 3 * 86400, include_superseded=False)
+            self.assertEqual([r[2] for r in res_stale], [alpha_old])
+
+            # Same-day (0.01d old) builds: default stale mode skips alpha_old, superseded removes it.
+            self._set_tree_mtime(alpha_old, now - 120)
+            self._set_tree_mtime(alpha_new, now - 10)
+            self._set_tree_mtime(beta_only, now - 60)
+
+            res_fresh = cargoy._scan_stale_build_hashes(target, now - 3 * 86400, include_superseded=False)
+            self.assertEqual(res_fresh, [])
+
+            res_sup = cargoy._scan_stale_build_hashes(target, now - 3 * 86400, include_superseded=True)
+            self.assertEqual([r[2] for r in res_sup], [alpha_old])
+            self.assertEqual(res_sup[0][3], 100)
+
+    def test_doctor_parallel_probes_and_l1_zero_hit_advisory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "config.toml").write_text('[build]\nrustc-wrapper = "sccache"\n', encoding="utf-8")
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+                '[profile.dev]\ndebug = "line-tables-only"\n\n'
+                '[profile.dev.package."*"]\nopt-level = 2\ndebug = false\n',
+                encoding="utf-8",
+            )
+            l0 = root / "l0"
+            l0.mkdir()
+            env = {
+                "CARGO_HOME": str(root / "cargo_home"),
+                "CARGO_INCREMENTAL": "0",
+                "CARGOY_CONFIG": "",
+                "AWS_ACCESS_KEY_ID": "test",
+            }
+
+            def _run_with_l1(l1_hits: int, l1_misses: int, cfg_path: str = "") -> dict[str, object]:
+                probe = {
+                    "ok": True,
+                    "version": "0.23.0",
+                    "location": "Multi-level (2 levels)",
+                    "cache_size": 100,
+                    "max_cache_size": 10000,
+                    "non_cacheable_compilations": 0,
+                    "not_cached": {},
+                    "basedirs": [],
+                    "hits": l1_hits + 10,
+                    "misses": l1_misses,
+                    "timeouts": 0,
+                    "read_errors": 0,
+                    "write_errors": 0,
+                    "cache_errors": 0,
+                    "levels": [
+                        {"name": "L0 (disk)", "location": f'Local disk: "{l0}"', "hits": 10, "misses": l1_misses, "write_failures": 0},
+                        {"name": "L1 (s3)", "location": "s3, name: sccache, prefix: /", "hits": l1_hits, "misses": l1_misses, "write_failures": 0},
+                    ],
+                }
+                out = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {**env, "CARGOY_CONFIG": cfg_path}, clear=False),
+                    mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                    mock.patch(
+                        "cargoy.shutil.which",
+                        side_effect=lambda n: f"/usr/bin/{n}" if n in ("rustc", "cargo", "sccache") else None,
+                    ),
+                    mock.patch("cargoy.run_cmd_capture", return_value=(0, "rustc 1.100.1", "")),
+                    mock.patch("cargoy._probe_sccache_stats", return_value=probe),
+                    contextlib.redirect_stdout(out),
+                ):
+                    for k in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "SCCACHE_ENDPOINT"):
+                        os.environ.pop(k, None)
+                    rc = cargoy.cmd_doctor(argparse.Namespace(dir=str(root), sizes=False, format="json"))
+                self.assertEqual(rc, 0)
+                return json.loads(out.getvalue())
+
+            hit_zero = _run_with_l1(0, 25)
+            codes = {a["code"] for a in hit_zero["advisories"]}
+            self.assertIn("sccache-l1-zero-hit", codes)
+
+            low_miss = _run_with_l1(0, 5)
+            self.assertNotIn("sccache-l1-zero-hit", {a["code"] for a in low_miss["advisories"]})
+
+            some_hits = _run_with_l1(1, 25)
+            self.assertNotIn("sccache-l1-zero-hit", {a["code"] for a in some_hits["advisories"]})
+
+            cfg = root / "cargoy.toml"
+            cfg.write_text('[doctor]\nignore_advisories = ["sccache-l1-zero-hit"]\n', encoding="utf-8")
+            ignored = _run_with_l1(0, 25, cfg_path=str(cfg))
+            self.assertNotIn("sccache-l1-zero-hit", {a["code"] for a in ignored["advisories"]})
+
+    def test_user_config_scan_roots_and_discover_repos(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            scan = root / "workspace"
+            repo_a = scan / "repo_a"
+            member_a = repo_a / "crates" / "core"
+            member_a.mkdir(parents=True)
+            (repo_a / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/core"]\n', encoding="utf-8")
+            (member_a / "Cargo.toml").write_text('[package]\nname = "core"\nversion = "0.1.0"\n', encoding="utf-8")
+
+            repo_b = scan / "app_b"
+            (repo_b / ".git").mkdir(parents=True)
+            (repo_b / "src-tauri").mkdir()
+            (repo_b / "src-tauri" / "Cargo.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\n', encoding="utf-8")
+
+            cfg = root / "cargoy.toml"
+            cfg.write_text(f'[gc]\nscan_roots = [{json.dumps(str(scan))}]\n', encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CARGOY_CONFIG": str(cfg)}, clear=False):
+                user_cfg = cargoy._load_user_config()
+            self.assertEqual(user_cfg["scan_roots"], [str(scan)])
+
+            repos = cargoy._discover_repos_under_roots([scan])
+            self.assertEqual(set(repos), {repo_b, repo_a})
+
+            # Plain `cargoy gc` without `--all`/`--scan-root` stays scoped to `--dir`
+            (repo_a / "target").mkdir()
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"CARGOY_CONFIG": str(cfg)}, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                contextlib.redirect_stdout(out),
+            ):
+                rc = cargoy.cmd_gc(
+                    argparse.Namespace(
+                        dir=str(repo_a),
+                        stale_days=3.0,
+                        apply=False,
+                        format="json",
+                        follow_symlinks_under=None,
+                    )
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertNotIn("multi_repo", payload)
+
+    def test_gc_actual_disk_freed_in_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main_wt = root / "main"
+            stale_wt = root / "stale"
+            (main_wt / "target").mkdir(parents=True)
+            (stale_wt / "target" / "debug").mkdir(parents=True)
+            (stale_wt / "target" / "debug" / "blob.bin").write_bytes(b"x" * 1024)
+            self._set_tree_mtime(stale_wt / "target", time.time() - 5 * 86400)
+
+            worktrees = [
+                {"path": str(main_wt), "branch": "refs/heads/main"},
+                {"path": str(stale_wt), "branch": "refs/heads/stale"},
+            ]
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"CARGOY_CONFIG": ""}, clear=False),
+                mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                contextlib.redirect_stdout(out),
+            ):
+                os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
+                rc = cargoy.cmd_gc(
+                    argparse.Namespace(
+                        dir=str(main_wt),
+                        stale_days=3.0,
+                        apply=True,
+                        format="json",
+                        follow_symlinks_under=None,
+                    )
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(out.getvalue())
+            self.assertEqual(data["reclaimed_bytes"], 1024)
+            self.assertIsInstance(data["actual_disk_freed_bytes"], int)
+            self.assertGreaterEqual(data["actual_disk_freed_bytes"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
