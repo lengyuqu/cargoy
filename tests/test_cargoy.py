@@ -2000,5 +2000,271 @@ class V07MultiRepoUnitHashAndDoctorTests(unittest.TestCase):
             self.assertGreaterEqual(data["actual_disk_freed_bytes"], 0)
 
 
+class V08ForwardingStreamingAndGcTests(unittest.TestCase):
+    @staticmethod
+    def _backdate(path: Path, days: float = 5.0) -> None:
+        old = time.time() - days * 86400
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in dirs + files:
+                os.utime(os.path.join(root, name), (old, old))
+        os.utime(path, (old, old))
+
+    def test_forwarding_preserves_double_dash_for_test_clippy_nextest_and_build(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def fake_stream(
+            cmd: list[str],
+            timeout: float | None = None,
+            cwd: Path | None = None,
+            **_kwargs: object,
+        ) -> dict[str, object]:
+            seen_cmds.append(cmd)
+            return {
+                "rc": 0,
+                "stdout_lines": [],
+                "stderr_text": "",
+                "timed_out": False,
+                "interrupted": False,
+                "elapsed_s": 0.1,
+            }
+
+        cases = [
+            (
+                ["test", "-p", "rg-db", "--test", "projects_migration", "--timeout", "1200", "--", "--ignored", "--nocapture"],
+                ["cargo", "test", "--message-format=json", "-p", "rg-db", "--test", "projects_migration", "--", "--ignored", "--nocapture"],
+            ),
+            (
+                ["test", "--", "--ignored", "--nocapture"],
+                ["cargo", "test", "--message-format=json", "--", "--ignored", "--nocapture"],
+            ),
+            (
+                ["clippy", "--", "-D", "warnings"],
+                ["cargo", "clippy", "--message-format=json", "--", "-D", "warnings"],
+            ),
+            (
+                ["clippy", "--all-targets", "--", "-D", "warnings"],
+                ["cargo", "clippy", "--message-format=json", "--all-targets", "--", "-D", "warnings"],
+            ),
+            (
+                ["nextest", "--", "--ignored"],
+                ["cargo", "nextest", "run", "--cargo-message-format=json", "--status-level=fail", "--", "--ignored"],
+            ),
+            (
+                ["nextest", "-p", "rg-http", "--", "--ignored"],
+                ["cargo", "nextest", "run", "--cargo-message-format=json", "--status-level=fail", "-p", "rg-http", "--", "--ignored"],
+            ),
+            (
+                ["build", "-p", "foo"],
+                ["cargo", "build", "--message-format=json", "-p", "foo"],
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "Cargo.toml").write_text('[package]\nname = "t"\nversion = "0.1.0"\n', encoding="utf-8")
+            with (
+                mock.patch("cargoy.shutil.which", return_value="/usr/bin/tool"),
+                mock.patch("cargoy.get_git_worktrees", return_value=[]),
+                mock.patch("cargoy._run_cargo_streaming", side_effect=fake_stream),
+                mock.patch.dict(os.environ, {}, clear=False),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                os.environ.pop("NEXTEST_STATUS_LEVEL", None)
+                for argv, expected in cases:
+                    seen_cmds.clear()
+                    rc = cargoy.main([argv[0], "--dir", str(root), *argv[1:]])
+                    self.assertEqual(rc, 0, argv)
+                    self.assertEqual(seen_cmds[-1], expected, argv)
+
+    def test_unknown_subcommand_typo_hint(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                cargoy.main(["docker"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("did you mean `doctor`?", err.getvalue())
+
+    def test_render_ai_output_elapsed_and_diagnostic_only_stats(self) -> None:
+        clean_res = {
+            "ok": True,
+            "raw_bytes": 5000,
+            "raw_diagnostic_bytes": 0,
+            "raw_errors": 0,
+            "folded_cascades": 0,
+            "dupes_dropped": 0,
+            "hidden_warnings": 0,
+            "truncated_errors": 0,
+            "errors": [],
+            "warnings": [],
+        }
+        out_clean = cargoy.render_ai_output(clean_res, show_stats=True, cargo_rc=0, elapsed_s=1.82)
+        self.assertIn("[cargoy] OK: 0 root err (1.8s)", out_clean)
+        self.assertNotIn("->", out_clean)
+        self.assertNotIn("%", out_clean)
+
+        diag_res = cargoy.compress_cargo_json_stream([compiler_message()])
+        diag_res["raw_bytes"] = 8000
+        out_err = cargoy.render_ai_output(diag_res, show_stats=True, cargo_rc=101, elapsed_s=0.43)
+        self.assertIn("[cargoy] FAIL: 1 root err (0.4s) |", out_err)
+        self.assertIn("->", out_err)
+
+    def test_streaming_lock_alert_heartbeat_and_quiet(self) -> None:
+        script = (
+            "import sys, time\n"
+            "sys.stderr.write('   Blocking waiting for file lock on build directory\\n')\n"
+            "sys.stderr.flush()\n"
+            "time.sleep(0.28)\n"
+        )
+        err_live = io.StringIO()
+        with contextlib.redirect_stderr(err_live):
+            res = cargoy._run_cargo_streaming(
+                [sys.executable, "-c", script],
+                timeout=5.0,
+                heartbeat=0.1,
+                stream_progress=True,
+            )
+        self.assertEqual(res["rc"], 0)
+        self.assertGreaterEqual(res["elapsed_s"], 0.2)
+        live_text = err_live.getvalue()
+        self.assertIn("[cargoy] Blocking waiting for file lock on build directory", live_text)
+        self.assertIn("[cargoy] still running", live_text)
+
+        err_quiet = io.StringIO()
+        with contextlib.redirect_stderr(err_quiet):
+            res_q = cargoy._run_cargo_streaming(
+                [sys.executable, "-c", script],
+                timeout=5.0,
+                heartbeat=0.0,
+                stream_progress=False,
+            )
+        self.assertEqual(res_q["rc"], 0)
+        self.assertEqual(err_quiet.getvalue(), "")
+
+    def test_gc_merged_only_match_and_target_lock_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main_wt = root / "main"
+            wt_merged = root / "wt-merged"
+            wt_stale = root / "wt-stale"
+            wt_busy = root / "wt-busy"
+            for d in (main_wt, wt_merged, wt_stale, wt_busy):
+                (d / "target" / "debug").mkdir(parents=True)
+                (d / "target" / "debug" / "a.bin").write_bytes(b"x" * 16)
+            self._backdate(wt_stale / "target", days=5.0)
+            old_h = main_wt / "target" / "debug" / "build" / "demo" / "0000000000000001"
+            new_h = main_wt / "target" / "debug" / "build" / "demo" / "0000000000000002"
+            (old_h / "out").mkdir(parents=True)
+            (old_h / "out" / "o").write_bytes(b"o" * 32)
+            (new_h / "out").mkdir(parents=True)
+            (new_h / "out" / "n").write_bytes(b"n" * 8)
+            self._backdate(old_h, days=5.0)
+
+            worktrees = [
+                {"path": str(main_wt), "branch": "refs/heads/main"},
+                {"path": str(wt_merged), "branch": "refs/heads/feat-merged"},
+                {"path": str(wt_stale), "branch": "refs/heads/feat-stale"},
+                {"path": str(wt_busy), "branch": "refs/heads/feat-busy"},
+            ]
+
+            busy_lock = wt_busy / "target" / ".cargo-lock"
+            busy_lock.write_bytes(b"")
+            main_lock = main_wt / "target" / "debug" / ".cargo-lock"
+            main_lock.write_bytes(b"")
+
+            open_fds: list[int] = []
+            try:
+                if cargoy.fcntl is not None:
+                    for lf in (busy_lock, main_lock):
+                        fd = os.open(str(lf), os.O_RDONLY)
+                        cargoy.fcntl.flock(fd, cargoy.fcntl.LOCK_EX | cargoy.fcntl.LOCK_NB)
+                        open_fds.append(fd)
+                    self.assertTrue(cargoy._is_target_locked(wt_busy / "target"))
+                    self.assertTrue(cargoy._is_target_locked(main_wt / "target"))
+                    self.assertFalse(cargoy._is_target_locked(wt_merged / "target"))
+                    lock_ctx = contextlib.nullcontext()
+                else:
+                    lock_ctx = mock.patch(
+                        "cargoy._is_target_locked",
+                        side_effect=lambda p: p.resolve() in {(wt_busy / "target").resolve(), (main_wt / "target").resolve()},
+                    )
+
+                def fake_merged(_cwd: Path, wt: dict[str, str], _main_ref: str) -> bool:
+                    return wt["path"] in {str(wt_merged), str(wt_busy)}
+
+                with (
+                    lock_ctx,
+                    mock.patch.dict(os.environ, {"CARGOY_CONFIG": ""}, clear=False),
+                    mock.patch("cargoy.get_git_worktrees", return_value=worktrees),
+                    mock.patch("cargoy._is_worktree_merged", side_effect=fake_merged),
+                    mock.patch("cargoy._is_worktree_dirty", return_value=False),
+                ):
+                    os.environ.pop("CARGOY_FOLLOW_SYMLINKS_UNDER", None)
+                    out_mo = io.StringIO()
+                    with contextlib.redirect_stdout(out_mo):
+                        rc = cargoy.cmd_gc(
+                            argparse.Namespace(
+                                dir=str(main_wt),
+                                stale_days=3.0,
+                                apply=False,
+                                merged=False,
+                                merged_only=True,
+                                match_patterns=None,
+                                sizes=False,
+                                sweep_build_hashes=True,
+                                sweep_incremental=False,
+                                format="text",
+                                prune=False,
+                                follow_symlinks_under=None,
+                            )
+                        )
+                    self.assertEqual(rc, 0)
+                    txt = out_mo.getvalue()
+                    self.assertIn("[MERGED] feat-merged", txt)
+                    self.assertIn("[KEEP  ] feat-stale", txt)
+                    self.assertIn("[BUSY  ] feat-busy", txt)
+                    self.assertIn("Sweep skipped", txt)
+                    self.assertIn("active Cargo build lock detected", txt)
+
+                    out_match = io.StringIO()
+                    with contextlib.redirect_stdout(out_match):
+                        rc2 = cargoy.cmd_gc(
+                            argparse.Namespace(
+                                dir=str(main_wt),
+                                stale_days=3.0,
+                                apply=False,
+                                merged=True,
+                                merged_only=False,
+                                match_patterns=["*merged*"],
+                                sizes=False,
+                                sweep_build_hashes=True,
+                                sweep_incremental=False,
+                                format="json",
+                                prune=False,
+                                follow_symlinks_under=None,
+                            )
+                        )
+                    self.assertEqual(rc2, 0)
+                    payload = json.loads(out_match.getvalue())
+                    by_branch = {w["branch"]: w for w in payload["worktrees"]}
+                    self.assertTrue(by_branch["feat-merged"]["selected"])
+                    self.assertEqual(by_branch["feat-stale"]["status"], "filtered")
+                    self.assertFalse(by_branch["feat-stale"]["selected"])
+                    self.assertEqual(by_branch["feat-busy"]["status"], "filtered")
+                    self.assertEqual(payload["build_hashes"], [])
+            finally:
+                for fd in open_fds:
+                    if cargoy.fcntl is not None:
+                        try:
+                            cargoy.fcntl.flock(fd, cargoy.fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+                if cargoy.fcntl is not None:
+                    self.assertFalse(cargoy._is_target_locked(wt_busy / "target"))
+
+
 if __name__ == "__main__":
     unittest.main()

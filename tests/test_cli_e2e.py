@@ -210,6 +210,49 @@ class CargoCheckE2ETests(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertIs(payload["ok"], True)
 
+    def test_build_clippy_and_test_ddash_forwarding_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "crate"
+            root.mkdir()
+            env = _isolated_env(Path(tmp) / "cargo_home", neutralize_wrapper=True)
+
+            # 1. cargoy build reports E0308 then succeeds with elapsed_s
+            self._make_crate(root, 'fn main() {\n    let x: String = 1;\n    println!("{}", x);\n}\n')
+            proc = _run(["build", "--format", "json"], root, env)
+            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIs(payload["ok"], False)
+            self.assertEqual(payload["errors"][0]["code"], "E0308")
+
+            self._make_crate(
+                root,
+                'fn main() {\n    let _unused_val = 1;\n}\n\n'
+                'fn warn_here() {\n    let unused_var = 1;\n}\n\n'
+                '#[test]\nfn loud_test() {\n    println!("HI_NOCAPTURE");\n    assert_eq!(1, 1);\n}\n\n'
+                '#[test]\n#[ignore]\nfn secret_ignored() {\n    println!("HI_IGNORED");\n    assert_eq!(2, 2);\n}\n',
+            )
+            proc = _run(["build", "--format", "json"], root, env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIs(payload["ok"], True)
+            self.assertIn("elapsed_s", payload)
+
+            # 2. cargoy clippy -- -D warnings forwards `--` cleanly
+            proc_clip = _run(["clippy", "--", "-D", "warnings"], root, env)
+            self.assertNotEqual(proc_clip.returncode, 0, proc_clip.stdout + proc_clip.stderr)
+
+            # 3. cargoy test -p cargoy_e2e -- --ignored --nocapture runs the ignored test
+            proc_test = _run(["test", "-p", "cargoy_e2e", "--", "--ignored", "--nocapture"], root, env)
+            self.assertEqual(proc_test.returncode, 0, proc_test.stdout + proc_test.stderr)
+            self.assertIn("1 passed", proc_test.stdout)
+            self.assertIn("HI_IGNORED", proc_test.stdout)
+
+            # 4. cargoy test -- --nocapture forwards `--` cleanly without package flags
+            proc_test2 = _run(["test", "--", "--nocapture"], root, env)
+            self.assertEqual(proc_test2.returncode, 0, proc_test2.stdout + proc_test2.stderr)
+            self.assertIn("1 passed", proc_test2.stdout)
+            self.assertIn("HI_NOCAPTURE", proc_test2.stdout)
+
 
 @unittest.skipUnless(
     shutil.which("cargo") and shutil.which("rustc") and shutil.which("cargo-nextest"),
@@ -527,6 +570,49 @@ class GcCliTests(unittest.TestCase):
             self.assertFalse(wt_clean_notarget.exists())
             self.assertTrue(wt_dirty.exists())
             self.assertTrue(wt_unmerged.exists())
+
+    def test_gc_merged_only_and_match_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main = root / "repo"
+            main.mkdir()
+            self._git(["init", "-q", "-b", "main"], main)
+            self._git(["config", "user.email", "test@example.com"], main)
+            self._git(["config", "user.name", "test"], main)
+            (main / ".gitignore").write_text("target/\n", encoding="utf-8")
+            (main / "f.txt").write_text("base\n", encoding="utf-8")
+            self._git(["add", "."], main)
+            self._git(["commit", "-qm", "init"], main)
+
+            wt_feat_merged = root / "wt-feat-merged"
+            wt_other_merged = root / "wt-other-merged"
+            wt_feat_unmerged = root / "wt-feat-unmerged"
+            self._git(["worktree", "add", "-q", "-b", "feat-merged", str(wt_feat_merged)], main)
+            self._git(["worktree", "add", "-q", "-b", "other-merged", str(wt_other_merged)], main)
+            self._git(["worktree", "add", "-q", "-b", "feat-unmerged", str(wt_feat_unmerged)], main)
+
+            (wt_feat_unmerged / "u.txt").write_text("wip\n", encoding="utf-8")
+            self._git(["add", "."], wt_feat_unmerged)
+            self._git(["commit", "-qm", "unmerged"], wt_feat_unmerged)
+
+            for wt_dir, sz in ((wt_feat_merged, 32), (wt_other_merged, 24), (wt_feat_unmerged, 48)):
+                (wt_dir / "target" / "debug").mkdir(parents=True)
+                (wt_dir / "target" / "debug" / "a.bin").write_bytes(b"z" * sz)
+            self._backdate(wt_feat_unmerged / "target", days=5.0)
+
+            env = _isolated_env(root / "cargo_home")
+            proc = _run(
+                ["gc", "--dir", str(main), "--merged-only", "--match", "feat-*", "--apply", "--format", "json"],
+                main,
+                env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertIs(data["ok"], True)
+            self.assertEqual(data["reclaimed_bytes"], 32)
+            self.assertFalse((wt_feat_merged / "target").exists())
+            self.assertTrue((wt_other_merged / "target").exists())
+            self.assertTrue((wt_feat_unmerged / "target").exists())
 
 
 if __name__ == "__main__":

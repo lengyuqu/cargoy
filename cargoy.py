@@ -20,6 +20,9 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import difflib
+import errno
+import fnmatch
 import json
 import os
 import platform
@@ -42,8 +45,18 @@ try:  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover (Windows)
+    fcntl = None  # type: ignore[assignment]
 
-VERSION = "0.7.0"
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover (POSIX)
+    msvcrt = None  # type: ignore[assignment]
+
+
+VERSION = "0.8.0"
 SCHEMA_CHECK = "cargoy.check/1"
 SCHEMA_DOCTOR = "cargoy.doctor/1"
 SCHEMA_GC = "cargoy.gc/1"
@@ -2034,10 +2047,10 @@ SETUP_BLOCK = f"""{SETUP_START}
 ## Rust build workflow (cargoy)
 
 - Prefer `cargoy check` over raw `cargo check` after editing `.rs` files: it returns compact root-cause diagnostics (span labels with expected/found, caret + continuation lines, fix suggestions, downstream cascades folded into the root cause) and hides warnings while errors remain. Subdirectory Cargo workspaces (e.g. `src-tauri/Cargo.toml`) are discovered automatically, or pass `--dir PATH`.
-- Use `cargoy clippy --all-targets`, `cargoy test` (add `--no-run` for compile-only), or `cargoy nextest` for the same treatment. Pass `--timeout SECONDS` on long builds to flush partial diagnostics on timeout or interrupt, and `--include-warnings` only after errors reach 0. `cargoy check --format json` emits `schema: "cargoy.check/1"`.
+- Use `cargoy build`, `cargoy clippy --all-targets`, `cargoy test` (add `--no-run` for compile-only), or `cargoy nextest` for the same treatment. Pass `--timeout SECONDS` on long builds to flush partial diagnostics on timeout or interrupt, and `--include-warnings` only after errors reach 0. `cargoy check --format json` emits `schema: "cargoy.check/1"`.
 - Trust the exit code and `ok` field: `FAIL` with `[cargo stderr]` means cargo itself failed (bad manifest, sccache wrapper refusal, build script) even when no compiler diagnostics were parsed.
 - Run `cargoy doctor` to audit effective Cargo config (global vs project sccache/incremental conflicts, endpoint reachability, `[profile.dev]` bloat, linker/OS mismatch, shared `CARGO_TARGET_DIR`, outdated setup block — verify with `cargoy setup --check`). Apply its fix hint, e.g. `cargoy init --profile local-fast --write` (single repo) or `cargoy init --profile multi-worktree --write` (parallel git worktrees with sccache).
-- Never share one `CARGO_TARGET_DIR` across parallel worktree agents; keep per-worktree `target/` and run `cargoy gc --apply` (add `--merged` for clean merged worktrees, `--remove-merged-worktrees` to remove clean merged worktrees themselves, `--sweep-build-hashes` / `--superseded` for Cargo 1.100 per-unit build hashes, `--sweep-incremental` for unused incremental dirs under sccache, `--scan-root` / `--all` across repos) to reclaim space.
+- Never share one `CARGO_TARGET_DIR` across parallel worktree agents; keep per-worktree `target/` and run `cargoy gc --apply` (add `--merged` or `--merged-only` for clean merged worktrees, `--match PATTERN` to scope by branch/path, `--remove-merged-worktrees` to remove clean merged worktrees themselves, `--sweep-build-hashes` / `--superseded` for Cargo 1.100 per-unit build hashes, `--sweep-incremental` for unused incremental dirs under sccache, `--scan-root` / `--all` across repos) to reclaim space.
 - Full workflow: https://github.com/lengyuqu/cargoy/blob/main/SKILL.md
 {SETUP_END}
 """
@@ -2409,6 +2422,7 @@ def render_ai_output(
     timed_out: bool = False,
     timeout_s: float | None = None,
     interrupted: bool = False,
+    elapsed_s: float | None = None,
 ) -> str:
     items: list[CompactDiagnostic] = res["errors"] + res["warnings"]
     body_lines: list[str] = []
@@ -2468,6 +2482,8 @@ def render_ai_output(
         meta_parts.append(f"{len(res['warnings'])} warn")
 
     header = f"[cargoy] {status}: " + ", ".join(meta_parts)
+    if elapsed_s is not None:
+        header += f" ({elapsed_s:.1f}s)"
     sections = [header]
     if body:
         sections.append(body)
@@ -2477,7 +2493,7 @@ def render_ai_output(
         label = f"[{subcmd or 'test'} output]"
         sections.append(label + "\n" + "\n".join(test_lines))
 
-    raw_stat_bytes = res.get("raw_diagnostic_bytes") or res["raw_bytes"]
+    raw_stat_bytes = res.get("raw_diagnostic_bytes", 0)
     if show_stats and raw_stat_bytes > 0:
         rendered_body = "\n".join(sections)
         out_bytes = len(rendered_body.encode("utf-8"))
@@ -2511,9 +2527,13 @@ LIBTEST_FLAGS = (
 def _split_test_args(extras: list[str], had_ddash: bool) -> tuple[list[str], list[str]]:
     """Split forwarded args into cargo args and libtest harness args.
 
-    `cargoy test --no-run --nocapture`      -> cargo: [--no-run], harness: [--nocapture]
-    `cargoy test -- --nocapture --exact f`  -> cargo: [],         harness: [--nocapture, --exact, f]
+    `cargoy test --no-run --nocapture`           -> cargo: [--no-run], harness: [--nocapture]
+    `cargoy test -p foo -- --ignored --nocapture` -> cargo: [-p, foo], harness: [--ignored, --nocapture]
+    `cargoy test -- --nocapture --exact f`       -> cargo: [],         harness: [--nocapture, --exact, f]
     """
+    if "--" in extras:
+        idx = extras.index("--")
+        return list(extras[:idx]), list(extras[idx + 1 :])
     if had_ddash:
         return [], list(extras)
     cargo_args: list[str] = []
@@ -2728,7 +2748,12 @@ def _stop_process(proc: subprocess.Popen[str], *, force: bool = False) -> None:
 
 
 def _run_cargo_streaming(
-    cmd: list[str], timeout: float | None = None, cwd: Path | None = None
+    cmd: list[str],
+    timeout: float | None = None,
+    cwd: Path | None = None,
+    *,
+    heartbeat: float | None = 30.0,
+    stream_progress: bool = True,
 ) -> dict[str, Any]:
     """Run Cargo with line-by-line stdout capture so partial diagnostics survive timeout/interrupt."""
     popen_kwargs: dict[str, Any] = {
@@ -2744,6 +2769,7 @@ def _run_cargo_streaming(
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         popen_kwargs["start_new_session"] = True
+    start_t = time.monotonic()
     proc = subprocess.Popen(cmd, **popen_kwargs)
     stdout_lines: list[str] = []
     stderr_chunks: list[str] = []
@@ -2751,18 +2777,68 @@ def _run_cargo_streaming(
     interrupted = False
     interrupt_sig: int | None = None
     stop_lock = threading.Lock()
+    prog_lock = threading.Lock()
+    stop_hb = threading.Event()
+    last_emit = start_t
+    last_progress_line = ""
+    lock_warned = False
 
     def _drain_stderr() -> None:
+        nonlocal last_emit, last_progress_line, lock_warned
         if proc.stderr is None:
             return
         try:
             for err_line in proc.stderr:
                 stderr_chunks.append(err_line)
+                stripped = err_line.strip()
+                if not stripped:
+                    continue
+                is_progress = stripped.startswith(_CARGO_PROGRESS_PREFIXES) or stripped.startswith("Running ")
+                emit_lock_line: str | None = None
+                with prog_lock:
+                    if is_progress:
+                        last_progress_line = _truncate(stripped, 100)
+                    if stream_progress and "Blocking waiting for file lock" in stripped and not lock_warned:
+                        lock_warned = True
+                        last_emit = time.monotonic()
+                        emit_lock_line = f"[cargoy] {stripped}\n"
+                if emit_lock_line is not None:
+                    try:
+                        sys.stderr.write(emit_lock_line)
+                        sys.stderr.flush()
+                    except OSError:
+                        pass
         except (OSError, ValueError):
             pass
 
     stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
     stderr_thread.start()
+
+    hb_thread: threading.Thread | None = None
+    if stream_progress and heartbeat is not None and heartbeat > 0:
+        def _heartbeat_loop() -> None:
+            nonlocal last_emit
+            wait_step = min(1.0, max(0.05, heartbeat))
+            while not stop_hb.wait(timeout=wait_step):
+                if proc.poll() is not None:
+                    break
+                now_t = time.monotonic()
+                msg: str | None = None
+                with prog_lock:
+                    if now_t - last_emit >= heartbeat:
+                        last_emit = now_t
+                        elapsed = int(now_t - start_t)
+                        suffix = f": {last_progress_line}" if last_progress_line else ""
+                        msg = f"[cargoy] still running ({elapsed}s){suffix}\n"
+                if msg is not None:
+                    try:
+                        sys.stderr.write(msg)
+                        sys.stderr.flush()
+                    except OSError:
+                        pass
+
+        hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+        hb_thread.start()
 
     timer: threading.Timer | None = None
 
@@ -2801,6 +2877,9 @@ def _run_cargo_streaming(
             interrupt_sig = getattr(signal, "SIGINT", None)
             _stop_process(proc)
     finally:
+        stop_hb.set()
+        if hb_thread is not None:
+            hb_thread.join(timeout=1.0)
         if timer is not None:
             timer.cancel()
         if sigterm_installed:
@@ -2833,6 +2912,7 @@ def _run_cargo_streaming(
         "stderr_text": "".join(stderr_chunks),
         "timed_out": timed_out,
         "interrupted": interrupted,
+        "elapsed_s": round(time.monotonic() - start_t, 2),
     }
 
 
@@ -2868,6 +2948,7 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
     test_lines: list[str] = []
     timed_out = False
     interrupted = False
+    elapsed_s: float | None = None
     timeout_s = getattr(args, "timeout", None)
 
     if args.stdin:
@@ -2913,11 +2994,25 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
             else:
                 cargo_cmd.extend(args.cargo_args)
 
-        run_res = _run_cargo_streaming(cargo_cmd, timeout=timeout_s, cwd=run_cwd)
+        quiet = bool(getattr(args, "quiet", False))
+        raw_hb = getattr(args, "heartbeat", 30.0)
+        hb = 0.0 if quiet else (30.0 if raw_hb is None else float(raw_hb))
+        if hb == 30.0 and not quiet:
+            run_res = _run_cargo_streaming(cargo_cmd, timeout=timeout_s, cwd=run_cwd)
+        else:
+            run_res = _run_cargo_streaming(
+                cargo_cmd,
+                timeout=timeout_s,
+                cwd=run_cwd,
+                heartbeat=hb,
+                stream_progress=not quiet,
+            )
         cargo_rc = run_res["rc"]
         stderr_text = run_res["stderr_text"]
         timed_out = bool(run_res["timed_out"])
         interrupted = bool(run_res["interrupted"])
+        raw_elapsed = run_res.get("elapsed_s")
+        elapsed_s = float(raw_elapsed) if raw_elapsed is not None else None
         lines = [line.rstrip("\r\n") for line in run_res["stdout_lines"]]
         if subcmd == "test":
             non_json = [line for line in lines if line.strip() and not line.lstrip().startswith("{")]
@@ -2973,6 +3068,8 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
             payload["timed_out"] = True
         if interrupted:
             payload["interrupted"] = True
+        if elapsed_s is not None:
+            payload["elapsed_s"] = elapsed_s
         if stderr_tail:
             payload["stderr_tail"] = stderr_tail
         if test_lines:
@@ -2990,6 +3087,7 @@ def cmd_cargo_wrap(subcmd: str, args: argparse.Namespace) -> int:
                 timed_out=timed_out,
                 timeout_s=timeout_s,
                 interrupted=interrupted,
+                elapsed_s=elapsed_s,
             )
         )
 
@@ -3028,6 +3126,114 @@ def _is_worktree_dirty(wt_path: Path) -> bool | None:
     if rc != 0:
         return None
     return bool(out.strip())
+
+
+def _is_file_locked(lock_file: Path) -> bool:
+    """Probe non-blockingly whether another process holds an exclusive lock on `lock_file`."""
+    if fcntl is not None:
+        fd: int | None = None
+        locked = False
+        try:
+            fd = os.open(str(lock_file), os.O_RDONLY)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+            return False
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return True
+            return False
+        finally:
+            if fd is not None:
+                if locked:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    if sys.platform == "win32" and msvcrt is not None:
+        fd = None
+        locked = False
+        try:
+            fd = os.open(str(lock_file), os.O_RDONLY)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            locked = True
+            return False
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) in (32, 33) or exc.errno in (errno.EACCES, errno.EAGAIN):
+                return True
+            return False
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (32, 33) or exc.errno in (
+                errno.EACCES,
+                errno.EAGAIN,
+                errno.EDEADLK,
+            ):
+                return True
+            return False
+        finally:
+            if fd is not None:
+                if locked:
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return False
+
+
+def _is_target_locked(target_dir: Path) -> bool:
+    """Return True if an existing Cargo lock file inside `target_dir` is actively held."""
+    if not target_dir.is_dir() or _is_link_or_junction(target_dir):
+        return False
+    candidates: list[Path] = []
+    top_lock = target_dir / ".cargo-lock"
+    if top_lock.is_file() and not top_lock.is_symlink():
+        candidates.append(top_lock)
+    try:
+        with os.scandir(target_dir) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                prof_path = Path(entry.path)
+                if _is_junction(prof_path):
+                    continue
+                lf = prof_path / ".cargo-lock"
+                if lf.is_file() and not lf.is_symlink():
+                    candidates.append(lf)
+    except OSError:
+        pass
+
+    for lf in candidates:
+        if _is_file_locked(lf):
+            return True
+    return False
+
+
+def _worktree_matches_patterns(branch: str, wt_path: Path, t_dir: Path, patterns: list[str]) -> bool:
+    if not patterns:
+        return True
+    haystacks = (branch, str(wt_path), str(t_dir))
+    for pat in patterns:
+        if any(ch in pat for ch in ("*", "?", "[")):
+            if any(fnmatch.fnmatchcase(h, pat) for h in haystacks):
+                return True
+        elif any(pat in h for h in haystacks):
+            return True
+    return False
 
 
 def _detect_hash_unit_key(crate_name: str, h_path: Path) -> str:
@@ -3374,7 +3580,9 @@ def _run_gc_single(
     )
     allowed_roots = _merge_allowed_symlink_roots(getattr(args, "follow_symlinks_under", None), user_cfg)
     remove_merged_wt = bool(getattr(args, "remove_merged_worktrees", False))
-    include_merged = bool(getattr(args, "merged", False)) or remove_merged_wt
+    merged_only = bool(getattr(args, "merged_only", False))
+    include_merged = bool(getattr(args, "merged", False)) or merged_only or remove_merged_wt
+    match_patterns = list(getattr(args, "match_patterns", None) or [])
     show_sizes = bool(getattr(args, "sizes", False))
     sweep_superseded = bool(getattr(args, "superseded", False))
     sweep_hashes = bool(getattr(args, "sweep_build_hashes", False)) or sweep_superseded
@@ -3412,12 +3620,14 @@ def _run_gc_single(
     if not worktrees:
         t_dir = cargo_root / "target"
         info = _inspect_target_path(t_dir)
+        matched_single = not match_patterns or _worktree_matches_patterns("main", cwd, t_dir, match_patterns)
         if info["broken"]:
             _say(f"[cargoy gc] Not a multi-worktree repo. Broken target/ symlink: {t_dir} -> {info['resolved']}")
         elif info["is_symlink"]:
             _say(f"[cargoy gc] Not a multi-worktree repo. Symlinked target/: {t_dir} -> {info['resolved']}")
             if (
-                allowed_roots
+                matched_single
+                and allowed_roots
                 and info["resolved"] is not None
                 and info["resolved"].is_dir()
                 and _is_under_allowed_roots(info["resolved"], allowed_roots)
@@ -3426,7 +3636,8 @@ def _run_gc_single(
         elif info["present"]:
             sz = dir_size_bytes(t_dir)
             _say(f"[cargoy gc] Not a multi-worktree repo. Local target/: {fmt_bytes(sz)}")
-            _add_retained("main", t_dir)
+            if matched_single:
+                _add_retained("main", t_dir)
         else:
             _say("[cargoy gc] No git worktrees or target/ directory found.")
         candidates: list[tuple[Path, Path, bool, str, int, float]] = []
@@ -3438,10 +3649,14 @@ def _run_gc_single(
         allowed_entries: list[tuple[str, Path]] = []
 
         mode_bits = [f"stale threshold: {stale_days}d"]
-        if include_merged:
+        if merged_only:
+            mode_bits.append("merged-only=on")
+        elif include_merged:
             mode_bits.append("merged=on")
         if sweep_superseded:
             mode_bits.append("superseded=on")
+        if match_patterns:
+            mode_bits.append(f"match={','.join(match_patterns)}")
         _say(f"[cargoy gc] Scanning {len(worktrees)} worktrees ({', '.join(mode_bits)})...")
         for idx, wt in enumerate(worktrees):
             wt_path = Path(wt["path"])
@@ -3451,42 +3666,45 @@ def _run_gc_single(
             is_main = idx == 0
             is_prunable = wt.get("prunable") == "true"
             if not info["present"]:
-                if remove_merged_wt and not is_main and not is_prunable and _is_worktree_merged(cwd, wt, main_ref):
-                    dirty = _is_worktree_dirty(wt_path)
-                    if dirty is True:
-                        _say(f"  [DIRTY ] {branch:<22} {'skip':>8}  {wt_path} (merged, uncommitted changes — skipped)")
-                        wt_records.append(
-                            {
-                                "branch": branch,
-                                "path": str(wt_path),
-                                "target_path": str(t_dir),
-                                "resolved": None,
-                                "status": "dirty",
-                                "size_bytes": None,
-                                "age_days": None,
-                                "selected": False,
-                                "remove_worktree": False,
-                            }
-                        )
-                    elif dirty is False:
-                        if _can_remove_worktree(wt_path, cwd, cur_wt_root):
-                            _say(f"  [RM-WT ] {branch:<22} {'remove':>8}  {wt_path} (merged, clean — worktree will be removed)")
-                            rm_wt_candidates.append((wt_path, branch))
+                if remove_merged_wt and not is_main and not is_prunable:
+                    if match_patterns and not _worktree_matches_patterns(branch, wt_path, t_dir, match_patterns):
+                        continue
+                    if _is_worktree_merged(cwd, wt, main_ref):
+                        dirty = _is_worktree_dirty(wt_path)
+                        if dirty is True:
+                            _say(f"  [DIRTY ] {branch:<22} {'skip':>8}  {wt_path} (merged, uncommitted changes — skipped)")
                             wt_records.append(
                                 {
                                     "branch": branch,
                                     "path": str(wt_path),
                                     "target_path": str(t_dir),
                                     "resolved": None,
-                                    "status": "merged",
-                                    "size_bytes": 0,
+                                    "status": "dirty",
+                                    "size_bytes": None,
                                     "age_days": None,
                                     "selected": False,
-                                    "remove_worktree": True,
+                                    "remove_worktree": False,
                                 }
                             )
-                        else:
-                            _say(f"  [KEPT  ] {branch:<22} {'skip':>8}  {wt_path} (contains current working directory)")
+                        elif dirty is False:
+                            if _can_remove_worktree(wt_path, cwd, cur_wt_root):
+                                _say(f"  [RM-WT ] {branch:<22} {'remove':>8}  {wt_path} (merged, clean — worktree will be removed)")
+                                rm_wt_candidates.append((wt_path, branch))
+                                wt_records.append(
+                                    {
+                                        "branch": branch,
+                                        "path": str(wt_path),
+                                        "target_path": str(t_dir),
+                                        "resolved": None,
+                                        "status": "merged",
+                                        "size_bytes": 0,
+                                        "age_days": None,
+                                        "selected": False,
+                                        "remove_worktree": True,
+                                    }
+                                )
+                            else:
+                                _say(f"  [KEPT  ] {branch:<22} {'skip':>8}  {wt_path} (contains current working directory)")
                 continue
             if not is_main:
                 has_secondary_targets = True
@@ -3545,7 +3763,8 @@ def _run_gc_single(
                     continue
             scan_path = resolved if is_sym else t_dir
             loc_str = f"{t_dir} -> {resolved}" if is_sym else f"{t_dir}"
-            if scan_path is not None:
+            matches_filter = not match_patterns or _worktree_matches_patterns(branch, wt_path, t_dir, match_patterns)
+            if scan_path is not None and matches_filter:
                 allowed_entries.append((branch, scan_path))
 
             if is_main:
@@ -3568,6 +3787,24 @@ def _run_gc_single(
                         "status": "main",
                         "size_bytes": wt_sz,
                         "age_days": wt_age,
+                        "selected": False,
+                    }
+                )
+                continue
+
+            if not matches_filter:
+                _say(f"  [SKIP  ] {branch:<22} {'filter':>8}  {loc_str} (did not match --match)")
+                if resolved is not None:
+                    protected_resolved.add(resolved)
+                wt_records.append(
+                    {
+                        "branch": branch,
+                        "path": str(wt_path),
+                        "target_path": str(t_dir),
+                        "resolved": str(resolved) if resolved is not None else None,
+                        "status": "filtered",
+                        "size_bytes": None,
+                        "age_days": None,
                         "selected": False,
                     }
                 )
@@ -3602,7 +3839,48 @@ def _run_gc_single(
                 )
                 continue
 
+            if scan_path is not None and _is_target_locked(scan_path):
+                _say(
+                    f"  [BUSY  ] {branch:<22} {'skip':>8}  {loc_str} "
+                    "(active Cargo build lock detected — skipped)"
+                )
+                if resolved is not None:
+                    protected_resolved.add(resolved)
+                wt_records.append(
+                    {
+                        "branch": branch,
+                        "path": str(wt_path),
+                        "target_path": str(t_dir),
+                        "resolved": str(resolved) if resolved is not None else None,
+                        "status": "busy",
+                        "size_bytes": None,
+                        "age_days": None,
+                        "selected": False,
+                    }
+                )
+                continue
+
             if is_prunable:
+                if merged_only:
+                    _say(
+                        f"  [KEEP  ] {branch:<22} {'skip':>8}  {loc_str} "
+                        "(prunable; skipped under --merged-only)"
+                    )
+                    if resolved is not None:
+                        protected_resolved.add(resolved)
+                    wt_records.append(
+                        {
+                            "branch": branch,
+                            "path": str(wt_path),
+                            "target_path": str(t_dir),
+                            "resolved": str(resolved) if resolved is not None else None,
+                            "status": "unmerged",
+                            "size_bytes": None,
+                            "age_days": None,
+                            "selected": False,
+                        }
+                    )
+                    continue
                 sz, latest = dir_stats(scan_path)
                 age_days = (now - latest) / 86400.0 if latest else float("inf")
                 _say(f"  [STALE ] {branch:<22} {fmt_bytes(sz):>8}  age={age_days:.1f}d  {loc_str}")
@@ -3671,6 +3949,27 @@ def _run_gc_single(
                     )
                     continue
 
+            if merged_only:
+                _say(
+                    f"  [KEEP  ] {branch:<22} {'skip':>8}  {loc_str} "
+                    "(unmerged; --merged-only)"
+                )
+                if resolved is not None:
+                    protected_resolved.add(resolved)
+                wt_records.append(
+                    {
+                        "branch": branch,
+                        "path": str(wt_path),
+                        "target_path": str(t_dir),
+                        "resolved": str(resolved) if resolved is not None else None,
+                        "status": "unmerged",
+                        "size_bytes": None,
+                        "age_days": None,
+                        "selected": False,
+                    }
+                )
+                continue
+
             is_stale, sz, latest = dir_stale_scan(scan_path, stale_before)
             age_days = (now - latest) / 86400.0 if latest else float("inf")
             status = "STALE" if is_stale else "ACTIVE"
@@ -3703,7 +4002,7 @@ def _run_gc_single(
             if scan_path.resolve() not in deleted_resolved:
                 _add_retained(label, scan_path)
 
-    if (sweep_hashes or sweep_inc) and not retained_targets:
+    if (sweep_hashes or sweep_inc) and not retained_targets and not match_patterns:
         main_target = cargo_root / "target"
         main_target_info = _inspect_target_path(main_target)
         if main_target_info["is_symlink"] and not main_target_info["broken"]:
@@ -3712,9 +4011,17 @@ def _run_gc_single(
                 "(symlinked target; pass --follow-symlinks-under <root> or configure ~/.config/cargoy/config.toml)"
             )
 
+    unlocked_retained: list[tuple[str, Path]] = []
+    if sweep_hashes or sweep_inc:
+        for wt_label, scan_target in retained_targets:
+            if _is_target_locked(scan_target):
+                _say(f"[cargoy gc] Sweep skipped {scan_target} (active Cargo build lock detected).")
+            else:
+                unlocked_retained.append((wt_label, scan_target))
+
     hash_candidates: list[tuple[str, Path, str, str, Path, int, float]] = []
     if sweep_hashes:
-        for wt_label, scan_target in retained_targets:
+        for wt_label, scan_target in unlocked_retained:
             found_hashes = _scan_stale_build_hashes(
                 scan_target, stale_before, include_superseded=sweep_superseded
             )
@@ -3736,7 +4043,7 @@ def _run_gc_single(
                 _say(f"  [HASH  ] {prof}/build/{crate:<22} {fmt_bytes(sum(sizes)):>8}  ({len(sizes)} {kind_word} hash(es))")
             if len(ranked) > 10:
                 _say(f"  ... (+{len(ranked) - 10} more crate(s))")
-        elif retained_targets:
+        elif unlocked_retained:
             msg_suffix = " (including superseded)" if sweep_superseded else f" older than {stale_days}d"
             _say(f"[cargoy gc] Build-hash sweep: no stale per-unit build hashes{msg_suffix}.")
 
@@ -3755,7 +4062,7 @@ def _run_gc_single(
             inc_skipped_reason = f"incremental is enabled (value={inc_val})"
             _say(f"[cargoy gc] Incremental sweep skipped: {inc_skipped_reason}.")
         else:
-            for wt_label, scan_target in retained_targets:
+            for wt_label, scan_target in unlocked_retained:
                 for prof, inc_dir, sz in _scan_stale_incremental_dirs(scan_target):
                     inc_candidates.append((wt_label, prof, inc_dir, sz))
             if inc_candidates:
@@ -3768,7 +4075,7 @@ def _run_gc_single(
                     _say(f"  [INCR  ] {wt_label:<22} {fmt_bytes(sz):>8}  {prof}/incremental  {inc_dir}")
                 if len(inc_candidates) > 10:
                     _say(f"  ... (+{len(inc_candidates) - 10} more dir(s))")
-            elif retained_targets:
+            elif unlocked_retained:
                 _say("[cargoy gc] Incremental sweep: no unused incremental dirs found.")
 
     reclaimable = (
@@ -4184,9 +4491,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_setup.set_defaults(func=cmd_setup)
 
-    # check / clippy / test / nextest
+    # check / build / clippy / test / nextest
     for name, desc in (
         ("check", "Run `cargo check` with AI-compressed diagnostics (extra args forwarded to cargo)."),
+        ("build", "Run `cargo build` with AI-compressed diagnostics (extra args forwarded to cargo)."),
         ("clippy", "Run `cargo clippy` with AI-compressed diagnostics (extra args forwarded to cargo)."),
         ("test", "Run `cargo test` with AI-compressed diagnostics + concise test summary (use --no-run for compile-only)."),
         ("nextest", "Run `cargo nextest run` with AI-compressed diagnostics + concise summary (extra args forwarded to nextest)."),
@@ -4212,6 +4520,17 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help="Abort cargo after N seconds and flush diagnostics collected so far.",
         )
+        pw.add_argument(
+            "--heartbeat",
+            type=float,
+            default=30.0,
+            help="Emit a single-line stderr heartbeat after N silent seconds (0 disables; default: 30).",
+        )
+        pw.add_argument(
+            "--quiet",
+            action="store_true",
+            help="Suppress live stderr file-lock alerts and heartbeat progress lines.",
+        )
         pw.add_argument("--stdin", action="store_true", help="Read `cargo --message-format=json` stream from stdin.")
         pw.set_defaults(func=lambda a, _n=name: cmd_cargo_wrap(_n, a))
 
@@ -4235,6 +4554,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--merged",
         action="store_true",
         help="Also reclaim clean secondary worktree targets whose branch/HEAD is already merged into the main worktree.",
+    )
+    p_gc.add_argument(
+        "--merged-only",
+        action="store_true",
+        help="Select ONLY clean merged secondary worktree targets (never stale unmerged worktrees or prunable entries).",
+    )
+    p_gc.add_argument(
+        "--match",
+        action="append",
+        dest="match_patterns",
+        default=None,
+        help="Filter secondary worktrees (and build-hash/incremental sweeps) by glob or substring against branch, worktree path, or target path (repeatable).",
     )
     p_gc.add_argument(
         "--sizes",
@@ -4307,13 +4638,18 @@ def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
     parser = build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    known_cmds = ("doctor", "init", "setup", "check", "build", "clippy", "test", "nextest", "gc")
+    if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in known_cmds:
+        matches = difflib.get_close_matches(raw_argv[0], known_cmds, n=1, cutoff=0.55)
+        if matches:
+            print(f"[cargoy] hint: did you mean `{matches[0]}`?", file=sys.stderr)
     args, extras = parser.parse_known_args(raw_argv)
     had_ddash = "--" in raw_argv
-    if extras and extras[0] == "--":
-        extras = extras[1:]
-    if args.command in ("check", "clippy", "test", "nextest"):
+    if args.command in ("check", "build", "clippy", "test", "nextest"):
+        if args.command in ("check", "build") and extras and extras[0] == "--":
+            extras = extras[1:]
         args.cargo_args = list(extras)
-        args.had_ddash = had_ddash
+        args.had_ddash = ("--" in extras) or (had_ddash and args.command in ("check", "build"))
     elif extras:
         parser.error("unrecognized arguments: " + " ".join(extras))
     else:
